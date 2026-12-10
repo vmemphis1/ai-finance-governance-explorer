@@ -38,7 +38,7 @@ export function closeViewer() {
 }
 
 /** Open an archived document at its referenced page and quote. */
-export async function openDocument(document_, { page, quote, caption, citations, activeIndex } = {}) {
+export async function openDocument(document_, { page, quote, caption, citations, activeIndex, quoteLabel } = {}) {
   closeViewer();
   currentDoc = document_;
   pendingQuote = quote || null;
@@ -83,7 +83,7 @@ export async function openDocument(document_, { page, quote, caption, citations,
           }, '›'))
       : null;
     quoteBar.replaceChildren(...[
-      el('span', { class: 'label' }, currentPos >= 0 ? `Cited [${openable[currentPos].index}]` : 'Cited text'),
+      el('span', { class: 'label' }, currentPos >= 0 ? `Cited [${openable[currentPos].index}]` : (quoteLabel || 'Cited text')),
       el('span', { class: 'viewer-quote-text' }, quote ? `“${quote}”` : caption || ''),
       nav,
     ].filter(Boolean));
