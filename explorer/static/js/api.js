@@ -70,6 +70,18 @@ export const api = {
       body: JSON.stringify({ sparql }),
     }),
 
+  /** Fetch available $0 AI chat engines and live knowledge-graph coverage. */
+  chatStatus: (ollamaUrl) => request(
+    `/api/chat/status${ollamaUrl ? `?ollamaUrl=${encodeURIComponent(ollamaUrl)}` : ''}`,
+  ),
+
+  /** Ask a grounded question over the knowledge graph. */
+  chat: (payload) => request('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }),
+
   /** Reload the ontology graph. */
   reload: () => request('/api/reload', { method: 'POST' }),
 };

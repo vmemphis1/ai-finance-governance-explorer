@@ -1,0 +1,2007 @@
+"""Zero-cost knowledge-graph AI chat with verified page-level citations.
+
+Every answer is grounded in the loaded RDF knowledge graph (and any corpus
+additions persisted to it). Citations resolve directly to `:EvidenceSnippet`
+individuals so the explorer can open the exact archived PDF page or HTML
+section with the verbatim passage highlighted.
+
+Two free ($0) synthesis modes are supported without external paid APIs:
+  - `builtin`: local offline Graph-RAG + SPARQL synthesizer (always available).
+  - `ollama` / `local`: optional local LLM running on loopback (e.g. Ollama or
+    LM Studio), fed only the retrieved grounded evidence and post-checked so
+    every inline `[n]` citation maps to a real verified snippet.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import csv
+from dataclasses import dataclass, field
+from ipaddress import ip_address
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from rdflib import Literal, URIRef
+from rdflib.namespace import DCTERMS, OWL, RDF, RDFS, SKOS
+
+from .graph_service import AFG, GraphService, curie
+from .questions import load_pack
+from . import views
+
+A = lambda name: URIRef(AFG + name)
+
+MAX_MESSAGE_CHARS = 4000
+MAX_HISTORY_TURNS = 10
+MAX_CITATIONS = 10
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+OLLAMA_PROBE_TIMEOUT = 0.45
+LLM_REQUEST_TIMEOUT = 90.0
+
+_STOPWORDS = frozenset({
+    "a", "about", "across", "after", "all", "also", "am", "an", "and", "any",
+    "are", "as", "at", "be", "been", "being", "between", "both", "but", "by",
+    "can", "could", "did", "do", "does", "doing", "each", "for", "from", "get",
+    "give", "had", "has", "have", "having", "her", "here", "hers", "him", "his",
+    "how", "i", "if", "in", "into", "is", "it", "its", "just", "list", "me",
+    "more", "most", "my", "no", "nor", "not", "now", "of", "on", "one", "only",
+    "or", "other", "our", "out", "over", "own", "please", "same", "say", "says",
+    "see", "she", "should", "show", "so", "some", "such", "tell", "than", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those",
+    "through", "to", "too", "under", "up", "use", "used", "using", "very", "was",
+    "we", "were", "what", "when", "where", "which", "while", "who", "whom",
+    "why", "will", "with", "would", "you", "your",
+})
+
+_ACTOR_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
+    "ANZ": ("anz", "anz bank", "anz banking", "anz banking group"),
+    "CommonwealthBank": ("cba", "commbank", "commonwealth bank", "commonwealth bank of australia"),
+    "GoldmanSachs": ("goldman", "goldman sachs", "gs", "goldman sachs group"),
+    "HSBC": ("hsbc", "hsbc holdings"),
+    "JPMorganChase": ("jpmorgan", "jp morgan", "jpmorgan chase", "jpmc", "jpm", "chase"),
+    "NAB": ("nab", "national australia bank"),
+    "Westpac": ("westpac", "wbc", "westpac banking", "westpac banking corporation"),
+    "APRA_CPG234": ("apra", "cpg 234", "cpg234", "apra cpg 234"),
+    "ASIC_RG271": ("rg 271", "rg271", "asic rg 271", "asic rg271", "idr"),
+    "ASIC_REP798": ("rep 798", "rep798", "asic rep 798", "asic rep798"),
+    "AustralianAIEthicsPrinciples": (
+        "australia's ai ethics principles", "australian ai ethics principles",
+        "ai ethics principles", "australian ethics principles",
+    ),
+    "AU_AI_Adoption": (
+        "australian ai adoption guidance", "ai adoption guidance",
+        "guidance for ai adoption", "au ai adoption",
+    ),
+    "EU_AI_Act": ("eu ai act", "european ai act", "regulation (eu) 2024/1689", "2024/1689", "eu act"),
+    "FSB_AI_2024": ("fsb 2024", "fsb ai 2024", "financial stability board 2024"),
+    "FSB_AI_2025": ("fsb 2025", "fsb ai 2025", "financial stability board 2025"),
+    "ISO_23894": ("iso 23894", "iso/iec 23894", "23894"),
+    "ISO_42001": ("iso 42001", "iso/iec 42001", "42001"),
+    "MAS_AIRM": ("mas", "mas airm", "airm", "monetary authority of singapore", "mindforge"),
+    "NIST_AI_RMF": ("nist", "nist ai rmf", "nist rmf", "ai rmf", "rmf 1.0"),
+    "NIST_GenAI_Profile": ("nist genai", "genai profile", "nist ai 600-1", "600-1"),
+    "OAIC_AI_Privacy": ("oaic", "oaic privacy", "oaic ai privacy", "privacy commissioner"),
+}
+
+# Common shared regulator prefixes that refer to a small family of frameworks.
+_ACTOR_GROUP_ALIASES: dict[str, tuple[str, ...]] = {
+    "asic": ("ASIC_RG271", "ASIC_REP798"),
+    "fsb": ("FSB_AI_2024", "FSB_AI_2025"),
+    "financial stability board": ("FSB_AI_2024", "FSB_AI_2025"),
+    "iso": ("ISO_23894", "ISO_42001"),
+}
+
+_JURISDICTION_ALIASES: dict[str, tuple[str, ...]] = {
+    "Australia": ("australia", "australian", "aussie", "au "),
+    "United States": ("united states", "us ", "u.s.", "american", "usa"),
+    "European Union": ("european union", "european", "europe", "eu "),
+    "United Kingdom": ("united kingdom", "uk ", "u.k.", "british"),
+    "Singapore": ("singapore", "singaporean"),
+    "International": ("international regulator", "international bodies", "international standards", "global standards"),
+}
+
+# Governance intents mapped to competency queries, RDF types, and statement topics.
+@dataclass(frozen=True)
+class IntentSpec:
+    id: str
+    label: str
+    question_id: str | None
+    keywords: tuple[str, ...]
+    phrases: tuple[str, ...] = ()
+    classes: tuple[str, ...] = ()
+    topics: tuple[str, ...] = ()
+    actors_only_kind: str | None = None  # "firm" | "regulator" | None
+
+
+INTENT_SPECS: tuple[IntentSpec, ...] = (
+    IntentSpec(
+        id="cq01_policy",
+        label="Formal AI governance policies",
+        question_id="cq01-formal-ai-governance-policy",
+        keywords=("policy", "policies", "formal", "published", "principles"),
+        phrases=(
+            "formal ai governance policy", "ai governance policy", "published ai policy",
+            "ai policy", "group artificial intelligence policy", "responsible ai principles",
+        ),
+        classes=("AIGovernancePolicy",),
+    ),
+    IntentSpec(
+        id="cq02_model_risk",
+        label="Model risk and AI risk terminology",
+        question_id="cq02-model-risk-terminology",
+        keywords=("algorithmic", "unexpectedly", "unexpected"),
+        phrases=(
+            "model risk", "algorithmic risk", "ai risk", "model governance risk",
+            "behaves unexpectedly", "describe the risk", "risk terminology",
+            "generative ai risk", "operational risk", "strategic risk",
+        ),
+        classes=("ModelRisk", "GenerativeAIRisk", "ModelRiskPolicy"),
+        topics=("Risk terminology",),
+    ),
+    IntentSpec(
+        id="cq03_explainability",
+        label="Explainability and transparency obligations",
+        question_id="cq03-explainability-obligations",
+        keywords=("explainability", "explainable", "explain", "interpretability", "interpretable", "transparency", "transparent", "understandable"),
+        phrases=(
+            "explainability obligation", "right to explanation", "transparency requirement",
+            "article 13", "transparency and explainability", "require explainability",
+        ),
+        classes=("ExplainabilityObligation", "Explainability"),
+        topics=("Transparency",),
+    ),
+    IntentSpec(
+        id="cq04_definition",
+        label="AI system definitions and alignment",
+        question_id="cq04-ai-definition-alignment",
+        keywords=("define", "defines", "definition", "definitions", "meaning"),
+        phrases=(
+            "definition of ai", "define ai", "ai system definition", "definition alignment",
+            "how do firms define", "article 3(1)", "machine-based system", "define an ai",
+        ),
+        classes=("DefinitionStatement",),
+        topics=("Definitions",),
+    ),
+    IntentSpec(
+        id="cq05_approval",
+        label="Pre-deployment review and approval processes",
+        question_id="cq05-approval-process",
+        keywords=("approval", "approve", "approved", "pre-deployment", "deployment", "validation", "validate", "re-validation", "revalidation", "exception", "exceptions"),
+        phrases=(
+            "approval process", "review process", "before deploying", "prior to use",
+            "prior to their use", "model validation", "model review", "pre-use review",
+            "deployment approval", "exceptions may be granted",
+        ),
+        classes=("AIDeploymentApproval", "ModelValidation"),
+        topics=("Approval",),
+    ),
+    IntentSpec(
+        id="cq06_governance_body",
+        label="AI governance bodies and oversight committees",
+        question_id="cq06-governance-body",
+        keywords=("committee", "committees", "board", "body", "bodies", "mrgr", "mrgc"),
+        phrases=(
+            "governance body", "governance bodies", "risk committee", "board committee",
+            "ai oversight", "responsible for ai oversight", "ai risk committee",
+            "model risk committee", "technology risk committee", "oversee ai",
+        ),
+        classes=("AIGovernanceBody",),
+    ),
+    IntentSpec(
+        id="cq07_framework_refs",
+        label="International frameworks referenced by policies and disclosures",
+        question_id="cq07-frameworks-referenced-by-policy",
+        keywords=("referenced", "references", "reference"),
+        phrases=(
+            "frameworks are explicitly referenced", "referenced in each firm",
+            "reference international frameworks", "references framework",
+            "external framework", "explicitly referenced", "aligned with the australian",
+        ),
+        topics=("Framework references",),
+    ),
+    IntentSpec(
+        id="cq08_high_risk",
+        label="High-risk AI vocabulary and model tiering",
+        question_id="cq08-high-risk-vocabulary",
+        keywords=("high-risk", "tier", "tiering", "tiered", "tiers", "classification", "classify", "creditworthiness", "credit"),
+        phrases=(
+            "high-risk ai", "high risk ai", "risk tier", "risk tiering",
+            "model tiering", "common vocabulary", "article 6", "annex iii",
+            "high-risk classification", "high risk classification",
+        ),
+        classes=("HighRiskTier", "RiskTier"),
+        topics=("Risk tiering",),
+    ),
+    IntentSpec(
+        id="cq09_third_party",
+        label="Third-party and vendor AI governance",
+        question_id="cq09-third-party-ai-governance",
+        keywords=("third-party", "third", "vendor", "vendors", "supplier", "suppliers", "outsourcing", "external", "externally", "procurement", "supply", "concentration"),
+        phrases=(
+            "third-party ai", "third party ai", "vendor governance", "supply chain",
+            "commercial ai", "due diligence", "service provider concentration",
+            "third-party governance", "externally enabled",
+        ),
+        classes=("ThirdPartyAIGovernance",),
+        topics=("Third-party governance",),
+    ),
+    IntentSpec(
+        id="cq10_terminology",
+        label="Cross-firm and cross-jurisdiction terminology divergence",
+        question_id="cq10-terminology-divergence-all",
+        keywords=("terminology", "divergence", "vocabulary", "terms", "phrasing", "wording", "synonyms"),
+        phrases=(
+            "terminology divergence", "different terms", "terms used by",
+            "compare terms", "how do the terms", "terminology comparison",
+        ),
+        classes=("TerminologyUsage",),
+    ),
+    IntentSpec(
+        id="topic_contestability",
+        label="Contestability, complaints, and challenging AI decisions",
+        question_id="persona-contestability",
+        keywords=("contestability", "contest", "challenge", "challenging", "complaint", "complaints", "dispute", "idr", "redress", "appeal", "reject", "timeframe"),
+        phrases=(
+            "challenge ai", "challenging ai", "internal dispute resolution",
+            "article 86", "rg 271", "30 calendar days", "reasons for the decision",
+            "customer complaint", "forums for challenge",
+        ),
+        topics=("Contestability",),
+    ),
+    IntentSpec(
+        id="topic_privacy",
+        label="Privacy, personal data, and AI data protection",
+        question_id="persona-citizen",
+        keywords=("privacy", "personal", "data", "minimisation", "minimization", "oaic", "confidential", "notifications"),
+        phrases=(
+            "personal data", "personal information", "privacy policy", "privacy policies",
+            "data protection", "data minimisation", "privacy act", "right to privacy",
+        ),
+        topics=("Privacy",),
+    ),
+    IntentSpec(
+        id="topic_fairness",
+        label="Fairness, algorithmic bias, and human rights",
+        question_id="persona-citizen",
+        keywords=("fairness", "fair", "fairly", "bias", "discrimination", "discriminate", "inclusive", "accessibility", "indigenous", "sovereignty"),
+        phrases=(
+            "unfair bias", "algorithmic bias", "unfair discrimination", "human rights",
+            "indigenous data sovereignty", "bias testing",
+        ),
+        classes=("AlgorithmicBias",),
+        topics=("Fairness",),
+    ),
+    IntentSpec(
+        id="topic_human_oversight",
+        label="Human oversight and escalation",
+        question_id="regulatory-process-requirements",
+        keywords=("human", "oversight", "supervision", "intervene", "override", "escalate", "escalation"),
+        phrases=(
+            "human oversight", "human-in-the-loop", "human in the loop",
+            "natural persons", "article 14", "executive escalation",
+        ),
+        classes=("HumanOversight",),
+        topics=("Human oversight",),
+    ),
+    IntentSpec(
+        id="topic_testing",
+        label="Testing, monitoring, and reliability",
+        question_id="persona-organisation",
+        keywords=("testing", "test", "monitoring", "monitor", "reliability", "reliable", "toolkit", "toolkits", "unintended", "piloting", "pilot"),
+        phrases=(
+            "testing and monitoring", "ongoing monitoring", "unintended consequences",
+            "responsible ai toolkit", "model performance", "reliable and safe",
+        ),
+        topics=("Testing and monitoring",),
+    ),
+    IntentSpec(
+        id="topic_documentation",
+        label="Documentation, inventories, and internal standards",
+        question_id="persona-regulator",
+        keywords=("documentation", "inventory", "inventories", "playbook", "airms", "enumerate", "technical", "monitoring"),
+        phrases=(
+            "technical documentation", "article 11", "ai inventory", "system inventory",
+            "responsible ai playbook", "incomplete model documentation",
+        ),
+        topics=("Documentation",),
+    ),
+    IntentSpec(
+        id="topic_data_governance",
+        label="Data governance requirements",
+        question_id="regulatory-process-requirements",
+        keywords=("dataset", "datasets", "training", "quality", "stewardship"),
+        phrases=("data governance", "article 10", "training, validation and testing data"),
+        classes=("DataGovernance",),
+    ),
+    IntentSpec(
+        id="topic_conformity",
+        label="Conformity assessment requirements",
+        question_id="regulatory-process-requirements",
+        keywords=("conformity", "audit", "annex"),
+        phrases=("conformity assessment", "article 43", "internal control"),
+        classes=("ConformityAssessment",),
+    ),
+    IntentSpec(
+        id="topic_accountability",
+        label="Accountability, training, and governance gaps",
+        question_id="persona-organisation",
+        keywords=("accountability", "accountable", "training", "train", "lifecycle", "ethics", "gap", "gaps"),
+        phrases=(
+            "clear accountability", "lifecycle accountability", "governance gap",
+            "data ethics", "home loan", "train our people",
+        ),
+        topics=("Accountability",),
+    ),
+    IntentSpec(
+        id="coverage_gaps",
+        label="Corpus coverage and evidence gaps across firms",
+        question_id="coverage-gaps",
+        keywords=("coverage", "missing", "verified", "unverified", "lack", "lacking", "summary", "overview"),
+        phrases=(
+            "coverage gap", "coverage gaps", "which firms have", "evidence gap",
+            "not verified", "overview of all firms", "summary of firms",
+        ),
+    ),
+    IntentSpec(
+        id="jurisdiction_scope",
+        label="Jurisdiction, territorial scope, and regulatory status",
+        question_id="persona-jurisdictions",
+        keywords=("jurisdiction", "jurisdictions", "territorial", "nexus", "consultation", "proposed", "enacted", "applicable", "applicability", "status"),
+        phrases=(
+            "territorial scope", "article 2", "mas consultation", "consultation responses",
+            "guardrails", "which jurisdictions", "jurisdictional scope",
+        ),
+        topics=("Jurisdiction",),
+    ),
+)
+
+STARTER_SUGGESTIONS: tuple[str, ...] = (
+    "Which firms describe a review or approval process before deploying an AI system?",
+    "How do banks and regulators define an AI system?",
+    "Which firms address third-party AI vendor governance, and what do regulators say?",
+    "What do banks and regulators say about contestability and challenging AI decisions?",
+    "Which governance bodies oversee AI risk at each firm?",
+    "How does JPMorgan's model tiering compare with the EU AI Act's high-risk classification?",
+)
+
+
+def _tokenize(text: str) -> list[str]:
+    """Normalize text into lowercase searchable tokens with light stemming."""
+    if not text:
+        return []
+    cleaned = (
+        text.lower()
+        .replace("\u2018", "'").replace("\u2019", "'")
+        .replace("\u201c", '"').replace("\u201d", '"')
+        .replace("\u2013", "-").replace("\u2014", "-")
+    )
+    raw = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", cleaned)
+    tokens: list[str] = []
+    for tok in raw:
+        parts = tok.split("-") if "-" in tok else [tok]
+        if "-" in tok:
+            tokens.append(tok)
+        for part in parts:
+            if len(part) < 2 and not part.isdigit():
+                continue
+            if part in _STOPWORDS:
+                continue
+            tokens.append(part)
+            stem = _stem(part)
+            if stem != part:
+                tokens.append(stem)
+    return tokens
+
+
+def _stem(word: str) -> str:
+    """Lightweight English suffix stripper for domain search recall."""
+    if len(word) <= 4 or word.isdigit():
+        return word
+    for suffix, repl in (
+        ("ies", "y"),
+        ("ing", ""),
+        ("tion", "t"),
+        ("ments", "ment"),
+        ("ment", ""),
+        ("ness", ""),
+        ("ed", ""),
+        ("es", ""),
+        ("s", ""),
+    ):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            return word[: -len(suffix)] + repl
+    return word
+
+
+def _contains_phrase(haystack_lower: str, phrase: str) -> bool:
+    """Word-boundary phrase check (handles punctuation cleanly)."""
+    p = phrase.strip().lower()
+    if not p:
+        return False
+    pattern = r"(?<![a-z0-9])" + re.escape(p) + r"(?![a-z0-9])"
+    return bool(re.search(pattern, haystack_lower))
+
+
+@dataclass
+class ActorRecord:
+    iri: str
+    local: str
+    label: str
+    kind: str  # "firm" | "regulator"
+    jurisdiction: str | None
+    description: str | None
+    comment: str | None
+    aliases: tuple[str, ...]
+    documents: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class EvidenceRecord:
+    iri: str
+    snippet: dict[str, Any]
+    actors: list[ActorRecord]
+    jurisdictions: set[str]
+    years: set[str]
+    topics: set[str]
+    assertion_classes: set[str]
+    assertions: list[dict[str, Any]]
+    statuses: list[str]
+    comments: list[str]
+    token_counts: Counter[str]
+    doc_len: int
+    raw_text_lower: str
+
+
+class _KnowledgeIndex:
+    """In-memory hybrid search and graph-structure index over a GraphService."""
+
+    def __init__(self, service: GraphService) -> None:
+        self.service = service
+        self.graph = service.graph
+        self.actors: dict[str, ActorRecord] = {}
+        self.actors_by_local: dict[str, ActorRecord] = {}
+        self.records: list[EvidenceRecord] = []
+        self.records_by_iri: dict[str, EvidenceRecord] = {}
+        self.idf: dict[str, float] = {}
+        self.avg_doc_len: float = 1.0
+        self.glossary: list[dict[str, str]] = []
+        self.pack_by_id: dict[str, dict[str, Any]] = {q["id"]: q for q in load_pack()}
+        self._build()
+
+    def _build(self) -> None:
+        self._load_glossary()
+        self._build_actors()
+        self._build_evidence()
+        self._build_bm25()
+
+    def _load_glossary(self) -> None:
+        path = self.service.root / "glossary" / "terms_v1.csv"
+        if not path.is_file():
+            return
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    if row.get("Term"):
+                        self.glossary.append({k: (v or "").strip() for k, v in row.items()})
+        except OSError:
+            return
+
+    def _build_actors(self) -> None:
+        g = self.graph
+        for kind, cls in (("firm", A("FinancialInstitution")), ("regulator", A("RegulatoryFramework"))):
+            for node in sorted(set(g.subjects(RDF.type, cls)), key=lambda u: str(u)):
+                if not isinstance(node, URIRef):
+                    continue
+                iri = str(node)
+                local = iri.rsplit("#", 1)[-1].rsplit("/", 1)[-1]
+                label = self.service.labels.get(iri, curie(iri))
+                jurisdiction = views._one(self.service, node, A("jurisdiction"))
+                description = views._one(self.service, node, DCTERMS.description)
+                comment = views._one(self.service, node, RDFS.comment)
+                aliases: set[str] = {label.lower(), local.lower().replace("_", " ")}
+                for alt in g.objects(node, SKOS.altLabel):
+                    aliases.add(str(alt).lower())
+                for extra in _ACTOR_EXTRA_ALIASES.get(local, ()):
+                    aliases.add(extra.lower())
+                docs = []
+                seen_docs: set[str] = set()
+                for pred in (A("hasGovernanceDisclosure"), DCTERMS.source):
+                    for doc_node in g.objects(node, pred):
+                        doc_iri = str(doc_node)
+                        if doc_iri not in seen_docs:
+                            seen_docs.add(doc_iri)
+                            rec = views.document_record(self.service, doc_iri)
+                            if rec:
+                                docs.append(rec)
+                actor = ActorRecord(
+                    iri=iri,
+                    local=local,
+                    label=label,
+                    kind=kind,
+                    jurisdiction=jurisdiction,
+                    description=description,
+                    comment=comment,
+                    aliases=tuple(sorted(aliases, key=len, reverse=True)),
+                    documents=docs,
+                )
+                self.actors[iri] = actor
+                self.actors_by_local[local] = actor
+
+    def _resolve_actors_for_snippet(self, snippet_node: URIRef) -> list[ActorRecord]:
+        """Resolve linked firms/regulatory frameworks within 2 hops or via source document."""
+        g = self.graph
+        actor_nodes = {URIRef(iri) for iri in self.actors}
+        found: set[str] = set()
+        claims = set(g.objects(snippet_node, A("supportsAssertion"))) | set(
+            g.subjects(A("hasEvidence"), snippet_node)
+        )
+        frontier = set(claims)
+        visited = set(claims) | {snippet_node}
+        skip_preds = {A("extractedFrom"), A("hasEvidence"), A("supportsAssertion")}
+        for _ in range(2):
+            nxt: set[URIRef] = set()
+            for node in frontier:
+                if node in actor_nodes:
+                    found.add(str(node))
+                for pred, obj in g.predicate_objects(node):
+                    if not isinstance(obj, URIRef):
+                        continue
+                    if obj in actor_nodes:
+                        found.add(str(obj))
+                    elif obj not in visited and str(pred).startswith(AFG) and pred not in skip_preds:
+                        nxt.add(obj)
+                for subj, pred in g.subject_predicates(node):
+                    if not isinstance(subj, URIRef):
+                        continue
+                    if subj in actor_nodes:
+                        found.add(str(subj))
+                    elif subj not in visited and str(pred).startswith(AFG) and pred not in skip_preds:
+                        nxt.add(subj)
+            visited |= nxt
+            frontier = nxt
+        if not found:
+            for doc in g.objects(snippet_node, A("extractedFrom")):
+                for pred in (A("hasGovernanceDisclosure"), DCTERMS.source):
+                    for subj in g.subjects(pred, doc):
+                        if subj in actor_nodes:
+                            found.add(str(subj))
+        return sorted((self.actors[iri] for iri in found), key=lambda a: a.label)
+
+    def _all_superclasses(self, node: URIRef) -> set[str]:
+        g = self.graph
+        classes: set[str] = set()
+        for t in g.objects(node, RDF.type):
+            if isinstance(t, URIRef) and t != OWL.NamedIndividual:
+                for sup in g.transitive_objects(t, RDFS.subClassOf):
+                    if isinstance(sup, URIRef) and str(sup).startswith(AFG):
+                        classes.add(str(sup).removeprefix(AFG))
+        return classes
+
+    def _build_evidence(self) -> None:
+        g = self.graph
+        for snippet in views.all_evidence(self.service):
+            sn_iri = snippet["iri"]
+            sn_node = URIRef(sn_iri)
+            actors = self._resolve_actors_for_snippet(sn_node)
+            jurisdictions = {a.jurisdiction for a in actors if a.jurisdiction}
+
+            claim_nodes = sorted(
+                set(g.objects(sn_node, A("supportsAssertion")))
+                | set(g.subjects(A("hasEvidence"), sn_node)),
+                key=lambda u: str(u),
+            )
+
+            assertions: list[dict[str, Any]] = []
+            topics: set[str] = set()
+            assertion_classes: set[str] = set()
+            statuses: list[str] = []
+            comments: list[str] = []
+            extra_text_parts: list[str] = []
+
+            for claim in claim_nodes:
+                if not isinstance(claim, URIRef):
+                    continue
+                c_iri = str(claim)
+                c_types = views._most_specific_types(self.service, claim)
+                type_labels = [self.service.labels.get(t, curie(t)) for t in c_types]
+                superclasses = self._all_superclasses(claim)
+                for denoted in g.objects(claim, A("denotesConcept")):
+                    if isinstance(denoted, URIRef):
+                        superclasses |= self._all_superclasses(denoted)
+                assertion_classes |= superclasses
+
+                topic = views._one(self.service, claim, A("statementTopic"))
+                status = views._one(self.service, claim, A("statementStatus"))
+                stmt_text = views._one(self.service, claim, A("statementText"))
+                def_text = views._one(self.service, claim, A("definitionText"))
+                term_text = views._one(self.service, claim, A("usesTerminology"))
+                comment = views._one(self.service, claim, RDFS.comment)
+                label = self.service.labels.get(c_iri, curie(c_iri))
+
+                if topic:
+                    topics.add(topic)
+                if status and status not in statuses:
+                    statuses.append(status)
+                if comment and comment not in comments:
+                    comments.append(comment)
+
+                # Gather skos:altLabel from the claim and its RDF types for synonym recall.
+                alt_labels = [str(v) for v in g.objects(claim, SKOS.altLabel)]
+                for t in c_types:
+                    alt_labels.extend(str(v) for v in g.objects(URIRef(t), SKOS.altLabel))
+
+                assertions.append({
+                    "value": c_iri,
+                    "curie": curie(c_iri),
+                    "label": label,
+                    "typeLabels": type_labels,
+                    "classes": sorted(superclasses),
+                    "statementTopic": topic,
+                    "statementStatus": status,
+                    "statementText": stmt_text,
+                    "definitionText": def_text,
+                    "usesTerminology": term_text,
+                    "comment": comment,
+                })
+                extra_text_parts.extend(
+                    p for p in (
+                        label, topic, status, stmt_text, def_text, term_text, comment,
+                        *type_labels, *alt_labels,
+                    ) if p
+                )
+
+            doc = snippet.get("document") or {}
+            doc_label = doc.get("label") or ""
+            doc_date = doc.get("documentDate") or ""
+            years = set(re.findall(r"\b(20\d{2})\b", f"{doc_date} {doc_label} {snippet.get('label', '')}"))
+
+            # Weighted token bag: exact quote & statement summaries carry higher weight.
+            weighted_chunks = [
+                (snippet.get("exactText") or "", 3),
+                (snippet.get("sectionReference") or "", 2),
+                (" ".join(extra_text_parts), 2),
+                (" ".join(f"{a.label} {' '.join(a.aliases)} {a.jurisdiction or ''}" for a in actors), 2),
+                (f"{doc_label} {doc.get('documentType') or ''} {doc_date} {snippet.get('pageReference') or ''}", 1),
+            ]
+            counts: Counter[str] = Counter()
+            for chunk, weight in weighted_chunks:
+                for tok in _tokenize(chunk):
+                    counts[tok] += weight
+
+            raw_lower = " ".join([
+                snippet.get("exactText") or "",
+                snippet.get("sectionReference") or "",
+                snippet.get("pageReference") or "",
+                doc_label,
+                *extra_text_parts,
+                *(a.label for a in actors),
+            ]).lower()
+
+            rec = EvidenceRecord(
+                iri=sn_iri,
+                snippet=snippet,
+                actors=actors,
+                jurisdictions=jurisdictions,
+                years=years,
+                topics=topics,
+                assertion_classes=assertion_classes,
+                assertions=assertions,
+                statuses=statuses,
+                comments=comments,
+                token_counts=counts,
+                doc_len=max(1, sum(counts.values())),
+                raw_text_lower=raw_lower,
+            )
+            self.records.append(rec)
+            self.records_by_iri[sn_iri] = rec
+
+    def _build_bm25(self) -> None:
+        n = len(self.records)
+        if not n:
+            self.avg_doc_len = 1.0
+            self.idf = {}
+            return
+        self.avg_doc_len = sum(r.doc_len for r in self.records) / n
+        df: Counter[str] = Counter()
+        for rec in self.records:
+            for tok in rec.token_counts:
+                df[tok] += 1
+        self.idf = {
+            tok: math.log(1.0 + (n - freq + 0.5) / (freq + 0.5))
+            for tok, freq in df.items()
+        }
+
+    def bm25(self, query_tokens: list[str], rec: EvidenceRecord, k1: float = 1.4, b: float = 0.65) -> float:
+        if not query_tokens:
+            return 0.0
+        score = 0.0
+        dl = rec.doc_len
+        avgdl = self.avg_doc_len
+        for tok in set(query_tokens):
+            tf = rec.token_counts.get(tok, 0)
+            if not tf:
+                continue
+            idf = self.idf.get(tok, 0.0)
+            denom = tf + k1 * (1.0 - b + b * dl / avgdl)
+            score += idf * (tf * (k1 + 1.0)) / denom
+        return score
+
+
+_INDEX_CACHE: dict[tuple[str, float], _KnowledgeIndex] = {}
+
+
+def _get_index(service: GraphService) -> _KnowledgeIndex:
+    key = (str(service.ontology), service.loaded_at)
+    idx = _INDEX_CACHE.get(key)
+    if idx is None:
+        # Keep cache bounded to recent loads.
+        if len(_INDEX_CACHE) > 8:
+            _INDEX_CACHE.clear()
+        idx = _KnowledgeIndex(service)
+        _INDEX_CACHE[key] = idx
+    return idx
+
+
+# ---------------------------------------------------------------------------
+# Query understanding & multi-turn context resolution
+# ---------------------------------------------------------------------------
+
+def _detect_actors(text: str, index: _KnowledgeIndex) -> list[ActorRecord]:
+    lower = text.lower()
+    matched: dict[str, ActorRecord] = {}
+    for actor in index.actors.values():
+        for alias in actor.aliases:
+            if len(alias) <= 1:
+                continue
+            if _contains_phrase(lower, alias):
+                matched[actor.iri] = actor
+                break
+    for group_alias, locals_list in _ACTOR_GROUP_ALIASES.items():
+        if _contains_phrase(lower, group_alias):
+            # Only expand a group prefix if no specific member of that group was already named.
+            already = any(
+                index.actors_by_local.get(loc) and index.actors_by_local[loc].iri in matched
+                for loc in locals_list
+            )
+            if not already:
+                for loc in locals_list:
+                    act = index.actors_by_local.get(loc)
+                    if act:
+                        matched[act.iri] = act
+    # Disambiguate "NIST" -> include NIST GenAI Profile when "genai"/"generative" is also present,
+    # otherwise NIST AI RMF 1.0 (or both if asking generally about NIST).
+    if _contains_phrase(lower, "nist") and not _contains_phrase(lower, "600-1") and not _contains_phrase(lower, "genai") and not _contains_phrase(lower, "generative"):
+        pass  # NIST_AI_RMF already matched via alias "nist"
+    if _contains_phrase(lower, "nist") and (_contains_phrase(lower, "generative") or _contains_phrase(lower, "genai") or _contains_phrase(lower, "inventory") or _contains_phrase(lower, "supply chain")):
+        genai = index.actors_by_local.get("NIST_GenAI_Profile")
+        if genai:
+            matched[genai.iri] = genai
+    return sorted(matched.values(), key=lambda a: a.label)
+
+
+def _detect_jurisdictions(text: str) -> list[str]:
+    padded = f" {text.lower()} "
+    found: list[str] = []
+    for jurisdiction, aliases in _JURISDICTION_ALIASES.items():
+        for alias in aliases:
+            if alias.endswith(" "):
+                if _contains_phrase(padded, alias.strip()):
+                    found.append(jurisdiction)
+                    break
+            elif _contains_phrase(padded, alias):
+                found.append(jurisdiction)
+                break
+    return found
+
+
+def _detect_intents(text: str) -> list[tuple[IntentSpec, float]]:
+    lower = text.lower()
+    tokens = set(_tokenize(text))
+    scored: list[tuple[IntentSpec, float]] = []
+    for spec in INTENT_SPECS:
+        score = 0.0
+        for phrase in spec.phrases:
+            if _contains_phrase(lower, phrase):
+                score += 4.5
+        matched_stems: set[str] = set()
+        for kw in spec.keywords:
+            st = _stem(kw)
+            if st in matched_stems:
+                continue
+            if kw in tokens or st in tokens:
+                matched_stems.add(st)
+                score += 1.4
+        if score >= 1.4:
+            scored.append((spec, score))
+    scored.sort(key=lambda item: (-item[1], item[0].id))
+    return scored
+
+
+def _is_followup(text: str) -> bool:
+    lower = text.strip().lower()
+    starters = (
+        "what about", "how about", "and ", "compare that", "compare it",
+        "compare with", "what does it", "does it", "do they", "what about them",
+        "what else", "any caveats", "what caveats", "which page", "where is that",
+        "in australia", "in the eu", "in the us", "same for", "how does that",
+        "what did they", "tell me more",
+    )
+    if any(lower.startswith(prefix) for prefix in starters):
+        return True
+    if re.search(r"\b(that|those|it|they|them|the same)\b", lower) and len(lower.split()) <= 12:
+        return True
+    return False
+
+
+def _detect_unknown_entity_cue(text: str, index: _KnowledgeIndex, actors: list[ActorRecord]) -> str | None:
+    """Detect when the user explicitly names an institution/regulator absent from the graph."""
+    if actors:
+        return None
+    # Common major financial institutions / regulators not in this 7-firm / 14-framework corpus.
+    known_outsiders = (
+        "macquarie", "barclays", "citigroup", "citibank", "citi", "bank of america",
+        "wells fargo", "morgan stanley", "ubs", "deutsche bank", "bnp paribas",
+        "santander", "ing bank", "rbc", "td bank", "dbs", "ocbc", "uob",
+        "bendigo", "suncorp", "bank of queensland", "boq", "sec ", "fca ", "occ ",
+        "federal reserve", "fed ", "eba ", "rba ", "reserve bank", "gdpr",
+    )
+    padded = f" {text.lower()} "
+    for name in known_outsiders:
+        if _contains_phrase(padded, name.strip()):
+            return name.strip().title() if len(name.strip()) > 3 else name.strip().upper()
+    return None
+
+
+@dataclass
+class Analysis:
+    question: str
+    effective_question: str
+    actors: list[ActorRecord]
+    jurisdictions: list[str]
+    years: set[str]
+    intents: list[tuple[IntentSpec, float]]
+    is_comparison: bool
+    is_overview: bool
+    glossary_matches: list[dict[str, str]]
+    inherited_from_history: bool
+    unknown_entity: str | None
+
+
+def _analyze_query(question: str, history: list[dict[str, str]], index: _KnowledgeIndex) -> Analysis:
+    actors = _detect_actors(question, index)
+    jurisdictions = _detect_jurisdictions(question)
+    years = set(re.findall(r"\b(20\d{2})\b", question))
+    intents = _detect_intents(question)
+    lower = question.lower()
+    inherited = False
+    effective = question
+
+    # Resolve conversational follow-ups from the most recent user turns.
+    prior_user_msgs = [
+        m.get("content", "") for m in history[-6:] if m.get("role") == "user" and m.get("content")
+    ]
+    if prior_user_msgs and (_is_followup(question) or (actors and not intents) or (jurisdictions and not intents and not actors)):
+        prev_text = " ".join(prior_user_msgs[-2:])
+        if not intents:
+            prev_intents = _detect_intents(prev_text)
+            if prev_intents:
+                intents = prev_intents
+                inherited = True
+                effective = f"{question} (context: {prior_user_msgs[-1]})"
+        if not actors and _is_followup(question):
+            prev_actors = _detect_actors(prev_text, index)
+            if prev_actors and not jurisdictions:
+                actors = prev_actors
+                inherited = True
+                effective = f"{question} (context: {prior_user_msgs[-1]})"
+
+    is_comparison = bool(
+        len(actors) >= 2
+        or any(w in lower for w in ("compare", "comparison", "versus", " vs ", "differ", "difference", "divergence", "contrast", "across"))
+    )
+    is_overview = bool(
+        not actors
+        and not intents
+        and any(
+            p in lower
+            for p in (
+                "what is in", "what's in", "what does this", "which firms are",
+                "what firms", "what banks", "which banks", "what regulators",
+                "which regulators", "what documents", "corpus", "knowledge graph",
+                "what can you answer", "help", "overview",
+            )
+        )
+    )
+
+    glossary_matches: list[dict[str, str]] = []
+    asks_meaning = any(
+        p in lower
+        for p in ("what is ", "what does ", "meaning of", "glossary", "explain the term", "define ")
+    )
+    if asks_meaning or not intents:
+        for entry in index.glossary:
+            term = entry.get("Term", "")
+            syns = [s.strip() for s in entry.get("Synonyms", "").split(",") if s.strip()]
+            if any(_contains_phrase(lower, cand) for cand in (term, *syns) if len(cand) > 2):
+                glossary_matches.append(entry)
+
+    unknown_entity = _detect_unknown_entity_cue(question, index, actors)
+    return Analysis(
+        question=question,
+        effective_question=effective,
+        actors=actors,
+        jurisdictions=jurisdictions,
+        years=years,
+        intents=intents,
+        is_comparison=is_comparison,
+        is_overview=is_overview,
+        glossary_matches=glossary_matches,
+        inherited_from_history=inherited,
+        unknown_entity=unknown_entity,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Retrieval + live SPARQL provenance
+# ---------------------------------------------------------------------------
+
+def _sparql_for_analysis(analysis: Analysis, index: _KnowledgeIndex, top_records: list[EvidenceRecord]) -> tuple[str | None, str | None, int]:
+    """Run the matching pack SPARQL query or a targeted evidence-trace SPARQL query."""
+    primary_intent = analysis.intents[0][0] if analysis.intents else None
+    if primary_intent and primary_intent.question_id and primary_intent.question_id in index.pack_by_id:
+        # Use the canonical competency/supporting query when it matches the scope.
+        q = index.pack_by_id[primary_intent.question_id]
+        res = index.service.run_local(q["sparql"])
+        return q["id"], q["sparql"], res.count if res.ok else 0
+
+    if analysis.actors:
+        values = " ".join(f"<{a.iri}>" for a in analysis.actors[:6])
+        sparql = (
+            "PREFIX : <https://w3id.org/ai-finance-governance#>\n"
+            "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n"
+            "PREFIX dcterms: <http://purl.org/dc/terms/>\n\n"
+            "SELECT DISTINCT ?actorLabel ?claimLabel ?documentLabel ?page ?quote\n"
+            "WHERE {\n"
+            f"  VALUES ?actor {{ {values} }}\n"
+            "  ?actor rdfs:label ?actorLabel .\n"
+            "  {\n"
+            "    ?actor (:hasStatement|:hasGovernancePolicy|:hasGovernanceBody|"
+            ":hasApprovalProcess|:hasGovernanceFramework|:hasGovernanceRequirement|"
+            ":classifiesSystemAs|:requiresDataGovernance|:requiresHumanOversight|"
+            ":requiresConformityAssessment) ?claim .\n"
+            "  } UNION {\n"
+            "    ?claim (:statedBy|:usedByActor) ?actor .\n"
+            "  } UNION {\n"
+            "    ?actor (:hasGovernanceDisclosure|dcterms:source) ?document .\n"
+            "    ?evidence :extractedFrom ?document ; :supportsAssertion ?claim .\n"
+            "  }\n"
+            "  ?evidence :supportsAssertion ?claim ; :extractedFrom ?document ; :exactText ?quote .\n"
+            "  ?claim rdfs:label ?claimLabel .\n"
+            "  ?document rdfs:label ?documentLabel .\n"
+            "  OPTIONAL { ?evidence :pageReference ?page }\n"
+            "}\n"
+            "ORDER BY ?actorLabel ?documentLabel ?page\n"
+        )
+        res = index.service.run_local(sparql)
+        return None, sparql, res.count if res.ok else 0
+
+    if top_records:
+        values = " ".join(f"<{rec.iri}>" for rec in top_records[:8])
+        sparql = (
+            "PREFIX : <https://w3id.org/ai-finance-governance#>\n"
+            "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\n"
+            "SELECT ?claimLabel ?documentLabel ?page ?section ?exactText\n"
+            "WHERE {\n"
+            f"  VALUES ?evidence {{ {values} }}\n"
+            "  ?evidence :extractedFrom ?document ; :exactText ?exactText .\n"
+            "  OPTIONAL { ?evidence :supportsAssertion ?claim . ?claim rdfs:label ?claimLabel }\n"
+            "  ?document rdfs:label ?documentLabel .\n"
+            "  OPTIONAL { ?evidence :pageReference ?page }\n"
+            "  OPTIONAL { ?evidence :sectionReference ?section }\n"
+            "}\n"
+        )
+        res = index.service.run_local(sparql)
+        return None, sparql, res.count if res.ok else 0
+
+    return None, None, 0
+
+
+def _retrieve_evidence(analysis: Analysis, index: _KnowledgeIndex, limit: int = MAX_CITATIONS) -> list[EvidenceRecord]:
+    """Combine structured KG matching with BM25 text scoring and entity diversity."""
+    if analysis.unknown_entity:
+        return []
+
+    query_tokens = _tokenize(analysis.effective_question)
+    # Expand tokens with glossary synonyms when relevant.
+    for entry in analysis.glossary_matches:
+        query_tokens.extend(_tokenize(entry.get("Term", "")))
+        query_tokens.extend(_tokenize(entry.get("Synonyms", "")))
+
+    primary_intent = analysis.intents[0][0] if analysis.intents else None
+    top_intent_score = analysis.intents[0][1] if analysis.intents else 0.0
+    secondary_intents = [
+        spec for spec, sc in analysis.intents[1:3]
+        if sc >= max(1.4, top_intent_score * 0.75)
+    ]
+    active_intents = ([primary_intent] if primary_intent else []) + secondary_intents
+
+    target_actor_iris = {a.iri for a in analysis.actors}
+    target_jurisdictions = set(analysis.jurisdictions)
+    lower_q = analysis.question.lower()
+
+    # Special filter for "firm" vs "regulator" scope clues in the question.
+    asks_firms_only = bool(
+        not target_actor_iris
+        and any(w in lower_q for w in ("which firms", "which banks", "each firm", "firm's", "firms "))
+        and not any(w in lower_q for w in ("regulator", "regulators", "regulatory", "frameworks"))
+    )
+    asks_regulators_only = bool(
+        not target_actor_iris
+        and any(w in lower_q for w in ("which regulatory", "which regulators", "regulatory frameworks"))
+        and not any(w in lower_q for w in ("firm", "firms", "bank", "banks"))
+    )
+
+    scored: list[tuple[float, float, EvidenceRecord]] = []
+    for rec in index.records:
+        rec_actor_iris = {a.iri for a in rec.actors}
+        rec_actor_kinds = {a.kind for a in rec.actors}
+
+        # Hard filter if specific actors were named.
+        if target_actor_iris and not (rec_actor_iris & target_actor_iris):
+            continue
+
+        # Jurisdiction filter when explicitly requested and no specific actors named.
+        if target_jurisdictions and not target_actor_iris and not (rec.jurisdictions & target_jurisdictions):
+            if not (primary_intent and primary_intent.id in ("cq03_explainability", "cq04_definition", "cq07_framework_refs", "cq10_terminology", "jurisdiction_scope")):
+                continue
+
+        if asks_firms_only and "firm" not in rec_actor_kinds:
+            continue
+        if asks_regulators_only and "regulator" not in rec_actor_kinds:
+            continue
+
+        bm25_score = index.bm25(query_tokens, rec)
+        struct_score = 0.0
+
+        # Intent-to-graph-structure matching.
+        for rank_idx, spec in enumerate(active_intents):
+            weight = 1.0 if (rank_idx == 0 or len(active_intents) <= 2) else 0.6
+            if spec.classes and (rec.assertion_classes & set(spec.classes)):
+                struct_score += 9.0 * weight
+            if spec.topics and (rec.topics & set(spec.topics)):
+                struct_score += 8.0 * weight
+            # Special intent boosts that mirror the exact CQ SPARQL patterns.
+            if spec.id == "cq01_policy" and ("AIGovernancePolicy" in rec.assertion_classes):
+                struct_score += 6.0 * weight
+            elif spec.id == "cq02_model_risk" and ("ModelRisk" in rec.assertion_classes or "GenerativeAIRisk" in rec.assertion_classes or "Risk terminology" in rec.topics):
+                struct_score += 6.0 * weight
+            elif spec.id == "cq03_explainability" and ("ExplainabilityObligation" in rec.assertion_classes or "Explainability" in rec.assertion_classes):
+                struct_score += 7.0 * weight
+            elif spec.id == "cq04_definition" and ("DefinitionStatement" in rec.assertion_classes):
+                struct_score += 10.0 * weight
+            elif spec.id == "cq05_approval" and ("AIDeploymentApproval" in rec.assertion_classes or "Approval" in rec.topics):
+                struct_score += 9.0 * weight
+            elif spec.id == "cq06_governance_body" and (
+                "AIGovernanceBody" in rec.assertion_classes
+                or any("committee" in a["label"].lower() for a in rec.assertions)
+            ):
+                struct_score += 10.0 * weight
+            elif spec.id == "cq07_framework_refs" and ("Framework references" in rec.topics):
+                struct_score += 10.0 * weight
+            elif spec.id == "cq08_high_risk" and (
+                "HighRiskTier" in rec.assertion_classes
+                or "Risk tiering" in rec.topics
+                or "creditworthiness" in rec.raw_text_lower
+            ):
+                struct_score += 9.0 * weight
+            elif spec.id == "cq09_third_party" and (
+                "ThirdPartyAIGovernance" in rec.assertion_classes
+                or "Third-party governance" in rec.topics
+            ):
+                struct_score += 9.0 * weight
+            elif spec.id == "cq10_terminology" and ("TerminologyUsage" in rec.assertion_classes):
+                struct_score += 9.0 * weight
+            elif spec.id == "coverage_gaps" and (
+                rec.assertion_classes & {"AIGovernancePolicy", "AIGovernanceBody", "AIDeploymentApproval"}
+            ):
+                struct_score += 7.0 * weight
+
+        # Year boost when user asks about 2024 / 2025 / 2026 specifically.
+        bonus = 0.0
+        if analysis.years:
+            bonus += 4.5 if (rec.years & analysis.years) else -1.5
+
+        # Jurisdiction boost if jurisdiction explicitly named alongside a broader CQ.
+        if target_jurisdictions and (rec.jurisdictions & target_jurisdictions):
+            bonus += 3.0
+
+        # Actor match boost when user explicitly named actor(s).
+        if target_actor_iris and (rec_actor_iris & target_actor_iris):
+            bonus += 3.5
+
+        total = struct_score + bonus + bm25_score
+
+        # Reject weak noise hits when neither structural intent nor strong lexical match fired.
+        if not target_actor_iris and not active_intents and bm25_score < 2.2:
+            continue
+        if active_intents and struct_score == 0.0 and bm25_score < 3.5:
+            continue
+        if total <= 0.1:
+            continue
+        scored.append((total, struct_score, rec))
+
+    # When strong structural KG hits exist for an intent, drop pure BM25 spillover noise.
+    if active_intents and any(st >= 7.0 for _, st, _ in scored):
+        scored = [item for item in scored if item[1] >= 4.0]
+
+    # If actor-only query with no intent (e.g. "Tell me about HSBC"), include its top diverse snippets.
+    if not scored and target_actor_iris:
+        for rec in index.records:
+            if {a.iri for a in rec.actors} & target_actor_iris:
+                scored.append((1.0, 0.0, rec))
+
+    scored.sort(key=lambda item: (-item[0], item[2].snippet.get("label", "")))
+
+    # Balance across actors so comparisons / multi-firm queries represent each matching institution.
+    if len(scored) <= limit:
+        return [rec for _, _, rec in scored]
+
+    selected: list[EvidenceRecord] = []
+    seen_iris: set[str] = set()
+    per_actor_cap = 2 if (analysis.is_comparison or len(target_actor_iris) != 1) else limit
+    if len(target_actor_iris) == 2:
+        per_actor_cap = max(3, limit // 2)
+    elif len(target_actor_iris) >= 3:
+        per_actor_cap = max(2, limit // len(target_actor_iris))
+
+    # First pass: guarantee best hit per distinct actor (so no matching firm/regulator is starved).
+    actor_counts: Counter[str] = Counter()
+    for _, _, rec in scored:
+        if len(selected) >= limit:
+            break
+        key = rec.actors[0].iri if rec.actors else rec.iri
+        if actor_counts[key] == 0:
+            selected.append(rec)
+            seen_iris.add(rec.iri)
+            actor_counts[key] += 1
+
+    # Second pass: fill remaining slots respecting per-actor cap.
+    for _, _, rec in scored:
+        if len(selected) >= limit:
+            break
+        if rec.iri in seen_iris:
+            continue
+        key = rec.actors[0].iri if rec.actors else rec.iri
+        if actor_counts[key] < per_actor_cap:
+            selected.append(rec)
+            seen_iris.add(rec.iri)
+            actor_counts[key] += 1
+
+    # Final pass: if slots remain, fill by pure score.
+    for _, _, rec in scored:
+        if len(selected) >= limit:
+            break
+        if rec.iri not in seen_iris:
+            selected.append(rec)
+            seen_iris.add(rec.iri)
+
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# Citation serialization
+# ---------------------------------------------------------------------------
+
+def _citation_payload(index_num: int, rec: EvidenceRecord, cited: bool = True) -> dict[str, Any]:
+    sn = rec.snippet
+    return {
+        "index": index_num,
+        "cited": cited,
+        "iri": sn["iri"],
+        "curie": sn["curie"],
+        "label": sn["label"],
+        "exactText": sn["exactText"],
+        "pageReference": sn["pageReference"],
+        "pdfPage": sn["pdfPage"],
+        "sectionReference": sn["sectionReference"],
+        "confidenceLevel": sn["confidenceLevel"],
+        "confidenceBand": sn["confidenceBand"],
+        "extractionDate": sn["extractionDate"],
+        "document": sn["document"],
+        "supports": rec.assertions,
+        "statuses": rec.statuses,
+        "comments": rec.comments,
+        "actors": [
+            {
+                "iri": a.iri,
+                "label": a.label,
+                "kind": a.kind,
+                "jurisdiction": a.jurisdiction,
+            }
+            for a in rec.actors
+        ],
+    }
+
+
+def _short_quote(text: str | None, limit: int = 160) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > limit * 0.6 else cut) + "…"
+
+
+def _page_tag(rec: EvidenceRecord) -> str:
+    sn = rec.snippet
+    if sn.get("pdfPage"):
+        return f"PDF p. {sn['pdfPage']}"
+    if sn.get("pageReference") and sn["pageReference"].lower() != "not paginated":
+        return sn["pageReference"]
+    if sn.get("sectionReference"):
+        return f"§ {sn['sectionReference']}"
+    return "archived HTML"
+
+
+# ---------------------------------------------------------------------------
+# Built-in Local Grounded Synthesizer ($0, offline, deterministic)
+# ---------------------------------------------------------------------------
+
+def _claim_summary(rec: EvidenceRecord) -> tuple[str, str | None]:
+    """Choose the sharpest graph-backed summary and epistemic caveat for a record."""
+    # Prefer GovernanceStatement text, then DefinitionStatement text, then TerminologyUsage, then label.
+    for a in rec.assertions:
+        if a.get("statementText"):
+            return a["statementText"], a.get("statementStatus")
+    for a in rec.assertions:
+        if a.get("definitionText"):
+            return f"Defines AI system as: “{a['definitionText']}”", a.get("comment")
+    for a in rec.assertions:
+        if a.get("usesTerminology"):
+            return f"Uses the term **“{a['usesTerminology']}”** ({a['label']}).", a.get("comment")
+    primary = rec.assertions[0] if rec.assertions else None
+    if primary:
+        summary = primary["label"]
+        caveat = primary.get("comment") or (
+            rec.snippet.get("confidenceLevel")
+            if rec.snippet.get("confidenceBand") in ("medium", "low", "review pending")
+            else None
+        )
+        return summary, caveat
+    return f"“{_short_quote(rec.snippet.get('exactText'), 150)}”", None
+
+
+def _corpus_gap_line(records: list[EvidenceRecord], index: _KnowledgeIndex, subject_phrase: str, jurisdictions: list[str]) -> str | None:
+    """Explicitly state which covered firms have no recorded evidence, without overclaiming."""
+    evidenced_firms = {a.iri for r in records for a in r.actors if a.kind == "firm"}
+    candidate_firms = [
+        a for a in index.actors.values()
+        if a.kind == "firm" and (not jurisdictions or a.jurisdiction in jurisdictions)
+    ]
+    missing = sorted(a.label for a in candidate_firms if a.iri not in evidenced_firms)
+    if not missing or not evidenced_firms:
+        return None
+    return (
+        f"**Corpus note:** No {subject_phrase} is currently recorded in the collected corpus for "
+        f"{', '.join(missing)}. Absence from the knowledge graph reflects an evidence gap in the "
+        f"collected public sources, not proof that a practice is absent."
+    )
+
+
+def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index: _KnowledgeIndex) -> tuple[str, list[str]]:
+    """Build a clear, grounded, inline-cited natural-language answer from KG evidence."""
+    primary_intent = analysis.intents[0][0] if analysis.intents else None
+
+    # 1. Explicit out-of-scope institution / regulator.
+    if analysis.unknown_entity:
+        firms = ", ".join(sorted(a.label for a in index.actors.values() if a.kind == "firm"))
+        return (
+            f"**{analysis.unknown_entity}** is not represented in the collected knowledge graph.\n\n"
+            f"The current corpus covers **7 financial institutions** ({firms}) and "
+            f"**{sum(1 for a in index.actors.values() if a.kind == 'regulator')} regulatory and standards frameworks** "
+            f"(including the EU AI Act, NIST AI RMF 1.0, NIST GenAI Profile, APRA CPG 234, ASIC RG 271 & REP 798, "
+            f"OAIC AI Privacy Guidance, Australia's AI Ethics Principles, Australian AI Adoption Guidance, MAS AIRM, FSB, and ISO/IEC 42001 & 23894).\n\n"
+            f"You can also upload additional public documents and evidence snippets on the **Corpus** tab.",
+            list(STARTER_SUGGESTIONS[:3]),
+        )
+
+    # 2. Corpus overview / help question.
+    if analysis.is_overview:
+        firms = sorted(a for a in index.actors.values() if a.kind == "firm")
+        regs = sorted(a for a in index.actors.values() if a.kind == "regulator")
+        docs = views.documents(index.service)
+        lines = [
+            f"This knowledge graph covers **{len(firms)} financial institutions**, **{len(regs)} regulatory and standards frameworks**, "
+            f"**{len(docs)} archived source documents**, and **{len(index.records)} verified evidence passages**.",
+            "",
+            "**Financial institutions:** " + ", ".join(f"{f.label} ({f.jurisdiction})" for f in firms),
+            "",
+            "**Regulatory & standards frameworks:** " + ", ".join(r.label for r in regs),
+            "",
+            "Ask any question about policies, pre-deployment approval processes, governance committees, AI definitions, "
+            "model risk terminology, high-risk tiering, third-party vendor governance, contestability, privacy, fairness, or human oversight. "
+            "Every cited passage opens straight to the highlighted page in the archived source.",
+        ]
+        return "\n".join(lines), list(STARTER_SUGGESTIONS[:3])
+
+    # 3. Actors with no extracted evidence snippets yet (e.g. APRA CPG 234, ISO 42001, ISO 23894).
+    if analysis.actors and not records:
+        parts = []
+        for actor in analysis.actors:
+            desc = actor.description or f"Recorded as a {actor.kind} in {actor.jurisdiction or 'an unspecified jurisdiction'}."
+            extra = ""
+            if actor.documents:
+                doc_names = ", ".join(d["label"] for d in actor.documents)
+                extra = f" An archived source document is linked in the corpus ({doc_names}), though no extracted evidence snippets are recorded for it yet."
+            else:
+                extra = " No source document or extracted evidence snippets are currently archived for it in the corpus."
+            parts.append(f"- **{actor.label}** ({actor.jurisdiction or 'scope recorded in graph'}): {desc}{extra}")
+        return (
+            "The knowledge graph includes a framework record for your query, with no extracted evidence passages yet:\n\n"
+            + "\n".join(parts),
+            [
+                "Which regulatory frameworks explicitly address explainability?",
+                "What do ASIC RG 271 and ASIC REP 798 say about AI governance?",
+            ],
+        )
+
+    # 4. Special handling for CQ7 (frameworks referenced in formal policies — documented corpus gap!).
+    if primary_intent and primary_intent.id == "cq07_framework_refs" and not analysis.actors:
+        lines = [
+            "No firm's **formal AI governance policy** in the collected corpus explicitly references an international AI governance framework. "
+            "For example, all ten pages of **HSBC's Principles for the Ethical Use of Data and AI (July 2024)** were searched for NIST, ISO/IEC, the EU AI Act, and OECD with no explicit reference found.",
+            "",
+            "However, two firms do reference external frameworks in **other public disclosures** (annual reports and a consultation submission — not formal published AI policies):",
+        ]
+        for idx_num, rec in enumerate(records, 1):
+            actor_name = rec.actors[0].label if rec.actors else "Source"
+            summary, status = _claim_summary(rec)
+            quote = _short_quote(rec.snippet.get("exactText"), 140)
+            note = f" *({status})*" if status else ""
+            lines.append(f"- **{actor_name}:** {summary} “{quote}” [{idx_num}]{note}")
+        return "\n".join(lines), [
+            "Which financial firms operating in Australia have published a formal AI governance policy?",
+            "How do banks and regulators define an AI system?",
+        ]
+
+    # 5. Pure glossary/concept definition question with no retrieved evidence.
+    if not records and analysis.glossary_matches:
+        lines = ["Here is how the ontology glossary defines the matching concept(s):"]
+        for entry in analysis.glossary_matches[:3]:
+            syns = f" *Synonyms:* {entry['Synonyms']}." if entry.get("Synonyms") else ""
+            notes = f" *Note:* {entry['Notes']}" if entry.get("Notes") else ""
+            lines.append(f"- **{entry['Term']}:** {entry['Definition']} *(Source: {entry.get('Source', 'ontology')})*.{syns}{notes}")
+        return "\n".join(lines), list(STARTER_SUGGESTIONS[:3])
+
+    # 6. Nothing grounded found in the knowledge graph.
+    if not records:
+        return (
+            "I could not find verified evidence matching that question in the collected knowledge graph.\n\n"
+            "Try asking about one of the **7 covered financial institutions** (ANZ, CBA, Goldman Sachs, HSBC, JPMorgan Chase, NAB, Westpac), "
+            "one of the **regulatory frameworks** (EU AI Act, NIST AI RMF, ASIC RG 271/REP 798, OAIC, MAS AIRM, FSB, Australia's AI Ethics Principles), "
+            "or a governance topic such as **approval processes**, **governance committees**, **AI definitions**, **model risk terminology**, "
+            "**third-party vendor governance**, **contestability**, **explainability**, **privacy**, or **fairness**.",
+            list(STARTER_SUGGESTIONS[:3]),
+        )
+
+    # 7. Grounded multi-record synthesis with inline [n] citations!
+    lines: list[str] = []
+
+    # Optional glossary preamble when user explicitly asked for a concept's definition alongside evidence.
+    if analysis.glossary_matches and any(p in analysis.question.lower() for p in ("what is ", "meaning of", "glossary")):
+        g = analysis.glossary_matches[0]
+        lines.append(f"In the ontology glossary, **{g['Term']}** is defined as: *{g['Definition']}* (Source: {g.get('Source', 'ontology')}).")
+        lines.append("")
+
+    # Opening framing sentence tailored to the question intent & entities.
+    actor_names = [a.label for a in analysis.actors]
+    if primary_intent:
+        lead = _intent_lead(primary_intent, analysis, records)
+        lines.append(lead)
+    elif len(actor_names) == 1:
+        lines.append(f"Here is what the collected knowledge graph records for **{actor_names[0]}** across its archived sources:")
+    elif len(actor_names) >= 2:
+        lines.append(f"Comparing **{', '.join(actor_names[:-1])} and {actor_names[-1]}** in the collected knowledge graph:")
+    else:
+        lines.append("Here are the most relevant evidence-backed findings in the knowledge graph:")
+    lines.append("")
+
+    # Group findings cleanly by actor when multiple records exist across institutions/frameworks.
+    grouped: list[tuple[str, list[tuple[int, EvidenceRecord]]]] = []
+    group_map: dict[str, list[tuple[int, EvidenceRecord]]] = {}
+    for idx_num, rec in enumerate(records, 1):
+        actor_label = rec.actors[0].label if rec.actors else (rec.snippet.get("document") or {}).get("label", "Source")
+        if actor_label not in group_map:
+            group_map[actor_label] = []
+            grouped.append((actor_label, group_map[actor_label]))
+        group_map[actor_label].append((idx_num, rec))
+
+    for actor_label, items in grouped:
+        actor_obj = items[0][1].actors[0] if items[0][1].actors else None
+        jur_tag = f" ({actor_obj.jurisdiction})" if actor_obj and actor_obj.jurisdiction else ""
+        if len(items) == 1:
+            idx_num, rec = items[0]
+            lines.append(_format_bullet(f"**{actor_label}**{jur_tag}", idx_num, rec, primary_intent))
+        else:
+            lines.append(f"**{actor_label}**{jur_tag}")
+            for idx_num, rec in items:
+                doc_date = (rec.snippet.get("document") or {}).get("documentDate") or ""
+                prefix = f"{rec.assertions[0]['statementTopic']}" if rec.assertions and rec.assertions[0].get("statementTopic") else (
+                    rec.assertions[0]["typeLabels"][0] if rec.assertions and rec.assertions[0].get("typeLabels") else doc_date
+                )
+                lines.append(_format_bullet(f"**{prefix}**" if prefix else "", idx_num, rec, primary_intent))
+
+    # Add epistemic / corpus-gap caveats where relevant.
+    caveat_block = _intent_caveat(primary_intent, analysis, records, index)
+    if caveat_block:
+        lines.append("")
+        lines.append(caveat_block)
+
+    follow_ups = _suggest_followups(analysis, records, index)
+    return "\n".join(lines), follow_ups
+
+
+def _intent_lead(intent: IntentSpec, analysis: Analysis, records: list[EvidenceRecord]) -> str:
+    actors_in_res = sorted({a.label for r in records for a in r.actors})
+    firms_in_res = sorted({a.label for r in records for a in r.actors if a.kind == "firm"})
+    regs_in_res = sorted({a.label for r in records for a in r.actors if a.kind == "regulator"})
+
+    if intent.id == "cq01_policy":
+        scope = f" in {', '.join(analysis.jurisdictions)}" if analysis.jurisdictions else ""
+        return f"The knowledge graph records formal or public AI governance policies/frameworks{scope} for **{len(firms_in_res)} institution(s)** ({', '.join(firms_in_res) or ', '.join(actors_in_res)}):"
+    if intent.id == "cq02_model_risk":
+        return "Across the collected disclosures, firms use differing risk terms—most commonly **“model risk”**, alongside **“Generative AI … operational risk”** and **“Artificial Intelligence Risk”**:"
+    if intent.id == "cq03_explainability":
+        return (
+            "The knowledge graph distinguishes between **binding regulatory requirements** (EU AI Act Article 13 for high-risk systems within its scope), "
+            "**voluntary frameworks** (Australia's AI Ethics Principles and NIST AI RMF 1.0), and **firm-level transparency principles**:"
+        )
+    if intent.id == "cq04_definition":
+        return (
+            f"The knowledge graph records **{len(records)} explicit AI system definition(s)** across {', '.join(actors_in_res)}. "
+            "Notably, Westpac's and CBA's public definitions closely mirror the EU AI Act Article 3(1) / OECD wording without citing it:"
+        )
+    if intent.id == "cq05_approval":
+        return f"The collected corpus records pre-deployment review, validation, or approval processes for **{len(firms_in_res)} firm(s)** ({', '.join(firms_in_res)}):"
+    if intent.id == "cq06_governance_body":
+        return f"The knowledge graph records internal AI or model-risk governance bodies for **{len(firms_in_res)} firm(s)** ({', '.join(firms_in_res)}):"
+    if intent.id == "cq08_high_risk":
+        return (
+            "The knowledge graph records **regulatory high-risk classification** alongside **firm-level internal model tiering** "
+            "without asserting legal equivalence between them:"
+        )
+    if intent.id == "cq09_third_party":
+        parts = []
+        if firms_in_res:
+            parts.append(f"firms ({', '.join(firms_in_res)})")
+        if regs_in_res:
+            parts.append(f"regulators/standards ({', '.join(regs_in_res)})")
+        return f"The knowledge graph records third-party / vendor AI governance evidence across {' and '.join(parts)}:"
+    if intent.id == "cq10_terminology":
+        return "Recorded terminology usages across firms and jurisdictions show where institutions share labels (e.g. *model risk*) versus diverge (*Responsible AI*, *unfair bias and decision-making*, *Generative AI operational risk*):"
+    if intent.id == "topic_contestability":
+        return (
+            "The knowledge graph records statements on **contestability, complaints, and challenging AI decisions**—"
+            "separating published firm commitments, consultation proposals, general IDR complaint rules, and conditional statutory rights:"
+        )
+    if intent.id == "coverage_gaps":
+        return "Summary of evidenced policies, governance bodies, and approval processes recorded in the collected corpus:"
+    top_score = analysis.intents[0][1] if analysis.intents else 0.0
+    co_intents = [spec for spec, sc in analysis.intents[:2] if sc >= max(1.4, top_score * 0.75)]
+    if len(co_intents) == 2:
+        topic_desc = f"**{co_intents[0].label.lower()}** and **{co_intents[1].label.lower()}**"
+    else:
+        topic_desc = f"**{intent.label.lower()}**"
+    if len(analysis.actors) >= 2:
+        names = [a.label for a in analysis.actors]
+        return f"Comparing **{', '.join(names[:-1])} and {names[-1]}** on {topic_desc}:"
+    return f"Evidence-backed findings in the knowledge graph for {topic_desc}:"
+
+
+def _format_bullet(prefix: str, idx_num: int, rec: EvidenceRecord, intent: IntentSpec | None) -> str:
+    summary, caveat = _claim_summary(rec)
+    quote = _short_quote(rec.snippet.get("exactText"), 155)
+    page_tag = _page_tag(rec)
+    doc_label = (rec.snippet.get("document") or {}).get("label", "")
+
+    # Avoid duplicating quote if summary already embeds the exact definition text.
+    if quote and quote.lower()[:40] not in summary.lower():
+        body = f"{summary} — *“{quote}”* ({doc_label}, {page_tag}) [{idx_num}]"
+    else:
+        body = f"{summary} ({doc_label}, {page_tag}) [{idx_num}]"
+
+    # Surface concise epistemic status or caveat where it adds essential precision.
+    if caveat and len(caveat) <= 140 and caveat.lower() not in body.lower():
+        body += f" — _{caveat}_"
+    elif rec.statuses and rec.statuses[0].lower() not in body.lower():
+        body += f" — _{rec.statuses[0]}_"
+
+    return f"- {prefix}: {body}" if prefix else f"- {body}"
+
+
+def _intent_caveat(intent: IntentSpec | None, analysis: Analysis, records: list[EvidenceRecord], index: _KnowledgeIndex) -> str | None:
+    if not intent:
+        return None
+    if intent.id == "cq01_policy" and not analysis.actors:
+        return (
+            "**Epistemic note:** Published principles pages (CBA's public AI approach, Westpac's Responsible AI Principles, HSBC's Principles) "
+            "are distinct from non-public internal policy instruments (such as CBA's named *Group Artificial Intelligence Policy*). "
+            + (_corpus_gap_line(records, index, "formal AI governance policy", analysis.jurisdictions) or "")
+        )
+    if intent.id == "cq05_approval" and not analysis.actors:
+        return _corpus_gap_line(records, index, "AI deployment approval or pre-use review process", analysis.jurisdictions)
+    if intent.id == "cq06_governance_body" and not analysis.actors:
+        return (
+            "**Epistemic note:** Some 2024 disclosures name a general model-risk committee without stating an explicit AI oversight remit "
+            "(for example, CBA's 2024 MRGC listing versus its 2025 *AI Risk Committee* listing). "
+            + (_corpus_gap_line(records, index, "AI governance body", analysis.jurisdictions) or "")
+        )
+    if intent.id == "cq03_explainability":
+        return (
+            "**Scope note:** Australia's AI Ethics Principles and NIST AI RMF 1.0 are voluntary frameworks; EU AI Act Article 13 "
+            "applies to high-risk AI systems within its statutory scope. Applicability to any specific institution requires separate legal assessment."
+        )
+    if intent.id == "cq09_third_party" and not analysis.actors:
+        return (
+            "**Scope note:** NAB's 2024 passage covers data shared with third parties in an AI/ML context rather than governance of third-party AI systems as such, "
+            "so it is not equivalent to HSBC's externally enabled AI controls. "
+            + (_corpus_gap_line(records, index, "firm third-party AI governance practice", analysis.jurisdictions) or "")
+        )
+    if intent.id == "coverage_gaps":
+        # Run live coverage-gaps SPARQL to report exact yes / not verified matrix.
+        q = index.pack_by_id.get("coverage-gaps")
+        if q:
+            res = index.service.run_local(q["sparql"])
+            if res.ok and res.rows:
+                rows_md = [
+                    f"- **{row[0]['value']}**: formal policy = `{row[1]['value']}`, governance body = `{row[2]['value']}`, approval process = `{row[3]['value']}`"
+                    for row in res.rows
+                ]
+                return "**Coverage across all 7 institutions** (`not verified` means not evidenced in collected sources, not absent):\n" + "\n".join(rows_md)
+    return None
+
+
+def _suggest_followups(analysis: Analysis, records: list[EvidenceRecord], index: _KnowledgeIndex) -> list[str]:
+    suggestions: list[str] = []
+    primary_intent = analysis.intents[0][0] if analysis.intents else None
+    seen_actors = {a.local for a in analysis.actors} | {a.local for r in records for a in r.actors}
+
+    if len(analysis.actors) == 1:
+        actor = analysis.actors[0]
+        if actor.kind == "firm":
+            other = "HSBC" if actor.local != "HSBC" else "Westpac"
+            suggestions.append(f"Compare {actor.label} with {other}")
+            suggestions.append(f"What does {actor.label} say about privacy and fairness?")
+        else:
+            suggestions.append(f"Which firms mention concepts related to {actor.label}?")
+    elif primary_intent:
+        if primary_intent.id == "cq05_approval":
+            suggestions.append("What exceptions does JPMorgan allow for pre-use model review?")
+            suggestions.append("Which governance bodies oversee AI risk at each firm?")
+        elif primary_intent.id == "cq04_definition":
+            suggestions.append("How do Australian firms' terms compare with US and UK counterparts?")
+            suggestions.append("Which firms have published a formal AI governance policy?")
+        elif primary_intent.id == "cq09_third_party":
+            suggestions.append("What did ASIC REP 798 find about AI governance gaps and documentation?")
+            suggestions.append("What due diligence does OAIC advise for commercial AI products?")
+        elif primary_intent.id == "topic_contestability":
+            suggestions.append("What explainability obligations exist across regulatory frameworks?")
+            suggestions.append("What do banks say about human oversight of AI systems?")
+        elif primary_intent.id == "cq08_high_risk":
+            suggestions.append("How does the EU AI Act define territorial scope for third-country firms?")
+            suggestions.append("What term does each firm use for model risk?")
+        elif primary_intent.id == "cq06_governance_body":
+            suggestions.append("Which firms describe a pre-deployment approval process?")
+            suggestions.append("Show coverage gaps across all seven financial institutions.")
+
+    # Fill up to 3 distinct helpful follow-ups.
+    for fallback in STARTER_SUGGESTIONS:
+        if len(suggestions) >= 3:
+            break
+        if fallback.lower() != analysis.question.lower() and fallback not in suggestions:
+            suggestions.append(fallback)
+    return suggestions[:3]
+
+
+# ---------------------------------------------------------------------------
+# Free Local LLM integration (Ollama & loopback OpenAI-compatible servers)
+# ---------------------------------------------------------------------------
+
+def _validate_local_url(url: str, *, allow_remote_env: bool = False) -> str:
+    """Validate an LLM endpoint URL and restrict client-supplied URLs to loopback."""
+    cleaned = (url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Enter a local server URL (for example http://127.0.0.1:11434).")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("The local LLM URL must start with http:// or https://.")
+    if not allow_remote_env:
+        host = parsed.hostname.lower()
+        if host != "localhost":
+            try:
+                is_loop = ip_address(host).is_loopback
+            except ValueError:
+                is_loop = False
+            if not is_loop:
+                raise ValueError(
+                    "For security and zero-cost operation, custom LLM URLs must point to localhost / 127.0.0.1."
+                )
+    return cleaned
+
+
+def probe_ollama(base_url: str | None = None) -> dict[str, Any]:
+    """Check whether a free local Ollama server is running and list its models."""
+    raw = base_url or os.environ.get("AFG_OLLAMA_URL") or DEFAULT_OLLAMA_URL
+    try:
+        url = _validate_local_url(raw, allow_remote_env=bool(os.environ.get("AFG_ALLOW_REMOTE_LLM")))
+    except ValueError as exc:
+        return {"available": False, "url": raw, "models": [], "error": str(exc)}
+    req = urllib.request.Request(f"{url}/api/tags", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=OLLAMA_PROBE_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = [
+            m["name"] for m in data.get("models", [])
+            if isinstance(m, dict) and isinstance(m.get("name"), str)
+        ]
+        return {"available": True, "url": url, "models": models, "error": None}
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ValueError):
+        return {"available": False, "url": url, "models": [], "error": None}
+
+
+def _build_llm_messages(
+    analysis: Analysis,
+    records: list[EvidenceRecord],
+    history: list[dict[str, str]],
+    index: _KnowledgeIndex,
+) -> list[dict[str, str]]:
+    """Construct a tightly grounded Graph-RAG prompt for a free local LLM."""
+    evidence_blocks: list[str] = []
+    for i, rec in enumerate(records, 1):
+        sn = rec.snippet
+        doc = sn.get("document") or {}
+        actors_str = ", ".join(f"{a.label} ({a.jurisdiction or a.kind})" for a in rec.actors) or "Unknown"
+        assertions_str = "; ".join(
+            f"{a['label']}" + (f" [status: {a['statementStatus']}]" if a.get("statementStatus") else "")
+            for a in rec.assertions
+        )
+        caveats_str = " | ".join(rec.comments) if rec.comments else ""
+        block = (
+            f"[{i}] Actor: {actors_str}\n"
+            f"    Document: {doc.get('label', 'Unknown')} ({doc.get('documentDate', '')})\n"
+            f"    Location: {sn.get('pageReference') or 'Not paginated'}"
+            + (f" · Section: {sn['sectionReference']}" if sn.get("sectionReference") else "") + "\n"
+            f"    Graph assertion: {assertions_str}\n"
+            f"    Exact verbatim quote: \"{sn.get('exactText') or ''}\""
+            + (f"\n    Caveat: {caveats_str}" if caveats_str else "")
+        )
+        evidence_blocks.append(block)
+
+    system_prompt = (
+        "You are an AI Finance Governance research assistant answering questions strictly over a local RDF knowledge graph.\n"
+        "RULES:\n"
+        "1. Base every claim ONLY on the numbered KNOWLEDGE GRAPH EVIDENCE below. Never invent facts, documents, pages, or institutions.\n"
+        "2. Cite every factual claim inline using exact square-bracket numbers like [1] or [2] that correspond to the numbered evidence below. Do not invent citation numbers.\n"
+        "3. Preserve epistemic qualifiers and caveats faithfully (e.g. voluntary vs binding, self-report vs verified implementation, exceptions explicitly allowed, consultation status dates).\n"
+        "4. Never claim that a firm lacks a practice merely because it is absent from the evidence; state that it is not verified in the collected corpus.\n"
+        "5. Keep your answer concise, well-structured with bullet points where comparing institutions, and directly answer the user's question."
+    )
+
+    context_header = (
+        f"KNOWLEDGE GRAPH COVERAGE: {sum(1 for a in index.actors.values() if a.kind == 'firm')} financial institutions, "
+        f"{sum(1 for a in index.actors.values() if a.kind == 'regulator')} regulatory frameworks, "
+        f"{len(index.records)} verified evidence passages.\n\n"
+    )
+    if evidence_blocks:
+        context_text = context_header + "KNOWLEDGE GRAPH EVIDENCE:\n" + "\n\n".join(evidence_blocks)
+    else:
+        context_text = (
+            context_header
+            + "KNOWLEDGE GRAPH EVIDENCE: None matched this query. State clearly that no verified evidence was found in the collected corpus."
+        )
+
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    for turn in history[-4:]:
+        role = turn.get("role")
+        content = (turn.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:1200]})
+    messages.append({
+        "role": "user",
+        "content": f"{context_text}\n\nUSER QUESTION:\n{analysis.question}",
+    })
+    return messages
+
+
+def _call_ollama(base_url: str, model: str, messages: list[dict[str, str]]) -> str:
+    payload = json.dumps({
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {"temperature": 0.1},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=LLM_REQUEST_TIMEOUT) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = ((data.get("message") or {}).get("content") or "").strip()
+    if not content:
+        raise RuntimeError("Ollama returned an empty response.")
+    return content
+
+
+def _call_local_openai(base_url: str, model: str, messages: list[dict[str, str]]) -> str:
+    endpoint = base_url if base_url.endswith("/chat/completions") else (
+        f"{base_url}/chat/completions" if base_url.endswith("/v1") else f"{base_url}/v1/chat/completions"
+    )
+    payload = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+        "stream": False,
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("AFG_LLM_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=LLM_REQUEST_TIMEOUT) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    choices = data.get("choices") or []
+    content = ((choices[0].get("message") or {}).get("content") if choices else "") or ""
+    content = content.strip()
+    if not content:
+        raise RuntimeError("The local LLM returned an empty response.")
+    return content
+
+
+def _verify_llm_citations(answer_text: str, max_index: int) -> tuple[str, set[int]]:
+    """Strip any out-of-range hallucinated citation indices and report verified indices."""
+    cited: set[int] = set()
+
+    def _clean(match: re.Match[str]) -> str:
+        raw_nums = [int(n) for n in re.findall(r"\d+", match.group(1))]
+        valid = [n for n in raw_nums if 1 <= n <= max_index]
+        if not valid:
+            return ""
+        cited.update(valid)
+        return "[" + ", ".join(str(n) for n in valid) + "]"
+
+    cleaned = re.sub(r"\[(\d+(?:\s*,\s*\d+)*)\]", _clean, answer_text)
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    return cleaned, cited
+
+
+# ---------------------------------------------------------------------------
+# Public API entrypoints called by explorer/server.py
+# ---------------------------------------------------------------------------
+
+def chat_status(
+    service: GraphService,
+    ollama_url: str | None = None,
+    ollama_probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return available $0 AI engines, local Ollama discovery, and live graph coverage."""
+    index = _get_index(service)
+    ollama = ollama_probe if ollama_probe is not None else probe_ollama(ollama_url)
+    env_local_url = os.environ.get("AFG_LLM_URL", "").strip()
+    env_local_model = os.environ.get("AFG_LLM_MODEL", "").strip()
+
+    engines = [
+        {
+            "id": "builtin",
+            "label": "Built-in Graph QA",
+            "description": "Local offline knowledge-graph engine. Zero setup, deterministic, $0.",
+            "available": True,
+            "cost": "$0 · offline",
+            "models": [],
+        },
+        {
+            "id": "ollama",
+            "label": "Ollama (Local LLM)",
+            "description": "Free open-weight models running locally on your machine via Ollama.",
+            "available": bool(ollama["available"] and ollama["models"]),
+            "reachable": bool(ollama["available"]),
+            "url": ollama["url"],
+            "models": ollama["models"],
+            "cost": "$0 · local",
+        },
+        {
+            "id": "local",
+            "label": "Local OpenAI-compatible",
+            "description": "LM Studio, llama.cpp server, or another localhost OpenAI-compatible server.",
+            "available": bool(env_local_url and env_local_model),
+            "url": env_local_url or "http://127.0.0.1:1234/v1",
+            "defaultModel": env_local_model,
+            "cost": "$0 · local",
+        },
+    ]
+
+    default_engine = "ollama" if (ollama["available"] and ollama["models"]) else "builtin"
+    default_model = ollama["models"][0] if default_engine == "ollama" else None
+
+    return {
+        "engines": engines,
+        "defaultEngine": default_engine,
+        "defaultModel": default_model,
+        "coverage": {
+            "firms": sum(1 for a in index.actors.values() if a.kind == "firm"),
+            "frameworks": sum(1 for a in index.actors.values() if a.kind == "regulator"),
+            "documents": len(views.documents(service)),
+            "snippets": len(index.records),
+        },
+        "suggestions": list(STARTER_SUGGESTIONS),
+    }
+
+
+def prepare_retrieval(service: GraphService, payload: dict[str, Any]) -> dict[str, Any]:
+    """Run all RDFLib graph indexing, retrieval, and SPARQL execution under the graph lock."""
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object.")
+    raw_message = payload.get("message")
+    if not isinstance(raw_message, str) or not raw_message.strip():
+        raise ValueError("Enter a question to ask the knowledge graph.")
+    if len(raw_message) > MAX_MESSAGE_CHARS:
+        raise ValueError(f"Questions must be at most {MAX_MESSAGE_CHARS} characters.")
+    question = raw_message.strip()
+
+    raw_history = payload.get("history") or []
+    if not isinstance(raw_history, list):
+        raise ValueError("Conversation history must be a list.")
+    history: list[dict[str, str]] = []
+    for item in raw_history[-MAX_HISTORY_TURNS:]:
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str):
+            history.append({"role": item["role"], "content": item["content"][:MAX_MESSAGE_CHARS]})
+
+    engine = str(payload.get("engine") or "builtin").strip().lower()
+    if engine not in ("builtin", "ollama", "local"):
+        raise ValueError("Choose a supported local engine: builtin, ollama, or local.")
+
+    model = str(payload.get("model") or "").strip()
+    local_url = str(payload.get("localUrl") or "").strip()
+    if engine == "ollama":
+        resolved_url = _validate_local_url(
+            local_url or os.environ.get("AFG_OLLAMA_URL") or DEFAULT_OLLAMA_URL,
+            allow_remote_env=bool(not local_url and os.environ.get("AFG_ALLOW_REMOTE_LLM")),
+        )
+    elif engine == "local":
+        resolved_url = _validate_local_url(
+            local_url or os.environ.get("AFG_LLM_URL") or "http://127.0.0.1:1234/v1",
+            allow_remote_env=bool(not local_url and os.environ.get("AFG_ALLOW_REMOTE_LLM")),
+        )
+        model = model or os.environ.get("AFG_LLM_MODEL", "").strip()
+    else:
+        resolved_url = ""
+
+    index = _get_index(service)
+    analysis = _analyze_query(question, history, index)
+    records = _retrieve_evidence(analysis, index, limit=MAX_CITATIONS)
+    question_id, sparql, sparql_rows = _sparql_for_analysis(analysis, index, records)
+
+    # Pre-compute built-in answer and LLM prompt payload while holding the graph snapshot.
+    builtin_answer, follow_ups = _synthesize_builtin(analysis, records, index)
+    llm_messages = _build_llm_messages(analysis, records, history, index) if engine != "builtin" else None
+    citations = [_citation_payload(i, rec, cited=True) for i, rec in enumerate(records, 1)]
+
+    return {
+        "engine": engine,
+        "model": model,
+        "url": resolved_url,
+        "analysis": analysis,
+        "records": records,
+        "citations": citations,
+        "builtin_answer": builtin_answer,
+        "follow_ups": follow_ups,
+        "llm_messages": llm_messages,
+        "trace": {
+            "intent": analysis.intents[0][0].id if analysis.intents else None,
+            "intentLabel": analysis.intents[0][0].label if analysis.intents else (
+                "Knowledge graph lookup" if records else "No matched evidence"
+            ),
+            "actors": [
+                {"iri": a.iri, "label": a.label, "kind": a.kind, "jurisdiction": a.jurisdiction}
+                for a in analysis.actors
+            ],
+            "jurisdictions": analysis.jurisdictions,
+            "inheritedContext": analysis.inherited_from_history,
+            "questionId": question_id,
+            "sparql": sparql,
+            "sparqlRows": sparql_rows,
+            "matchedSnippets": len(records),
+            "totalSnippets": len(index.records),
+        },
+    }
+
+
+def complete_response(prepared: dict[str, Any], started_at: float) -> dict[str, Any]:
+    """Finalize the answer outside the graph lock (running optional local LLM if requested)."""
+    engine = prepared["engine"]
+    model = prepared["model"]
+    url = prepared["url"]
+    citations = prepared["citations"]
+    answer = prepared["builtin_answer"]
+    fallback_notice: str | None = None
+    used_engine = "builtin"
+    used_label = "Built-in Graph QA"
+    used_model: str | None = None
+    used_cost = "$0 · offline"
+
+    if engine in ("ollama", "local") and prepared["llm_messages"]:
+        try:
+            chosen_model = model
+            if engine == "ollama" and not chosen_model:
+                probe = probe_ollama(url)
+                if probe["models"]:
+                    chosen_model = probe["models"][0]
+                else:
+                    raise RuntimeError("No Ollama models found locally. Run `ollama pull llama3.2` first.")
+            if engine == "local" and not chosen_model:
+                raise RuntimeError("Enter a local model name for your OpenAI-compatible server.")
+
+            raw = (
+                _call_ollama(url, chosen_model, prepared["llm_messages"])
+                if engine == "ollama"
+                else _call_local_openai(url, chosen_model, prepared["llm_messages"])
+            )
+            verified_text, cited_nums = _verify_llm_citations(raw, len(citations))
+            if citations and not cited_nums:
+                # Guarantee clickable page citations even if a small local model omitted brackets.
+                refs = " ".join(f"[{c['index']}]" for c in citations[:4])
+                verified_text = f"{verified_text}\n\nSources: {refs}"
+                cited_nums = {c["index"] for c in citations[:4]}
+            for c in citations:
+                c["cited"] = c["index"] in cited_nums
+            answer = verified_text
+            used_engine = engine
+            used_label = "Ollama (Local LLM)" if engine == "ollama" else "Local LLM"
+            used_model = chosen_model
+            used_cost = "$0 · local"
+        except Exception as exc:
+            fallback_notice = f"Local LLM unavailable ({exc}); answered with Built-in Graph QA instead."
+            for c in citations:
+                c["cited"] = True
+    else:
+        # Mark which citations appear inline in the built-in answer.
+        cited_in_text = {int(n) for n in re.findall(r"\[(\d+)\]", answer)}
+        for c in citations:
+            c["cited"] = (c["index"] in cited_in_text) if cited_in_text else True
+
+    trace = dict(prepared["trace"])
+    trace["elapsedMs"] = round((time.perf_counter() - started_at) * 1000, 1)
+
+    return {
+        "answer": answer,
+        "citations": citations,
+        "engine": {
+            "id": used_engine,
+            "label": used_label,
+            "model": used_model,
+            "cost": used_cost,
+            "fallbackNotice": fallback_notice,
+        },
+        "trace": trace,
+        "followUps": prepared["follow_ups"],
+    }
+
+
+def answer_question(service: GraphService, payload: dict[str, Any]) -> dict[str, Any]:
+    """Convenience entrypoint that executes both retrieval and response synthesis."""
+    started = time.perf_counter()
+    with service._lock:
+        service.ensure_fresh()
+        prepared = prepare_retrieval(service, payload)
+    return complete_response(prepared, started)

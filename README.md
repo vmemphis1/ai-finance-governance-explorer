@@ -19,6 +19,7 @@ The prototype covers **7 financial institutions**, **32 archived source document
 ## Explorer
 
 - **Explore** runs the ten competency questions and supporting queries for tasks such as comparing terminology or finding gaps in the corpus. It also lists saved queries from Build.
+- **Chat** answers natural-language questions over the live knowledge graph for $0 using a built-in offline Graph-RAG engine (or an optional free local LLM via Ollama / LM Studio on localhost). Every inline citation opens the archived PDF or HTML directly on the exact highlighted passage, with prev/next stepping across all cited pages and an inspectable SPARQL trace.
 - **Build** lets you assemble a question from record types, relationships and values present in the graph. It previews how many records match as you go. You can run, copy or bookmark the resulting SPARQL query, or write one in the advanced editor.
 - **Graph** visualises the populated records, the class hierarchy or the immediate neighbours of a selected record. Select a node to inspect it, or open **See in graph** from a predefined query to highlight its returned resources.
 - **Schema** shows the ontology's classes and properties, including their definitions and relationships.

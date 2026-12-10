@@ -38,7 +38,7 @@ export function closeViewer() {
 }
 
 /** Open an archived document at its referenced page and quote. */
-export async function openDocument(document_, { page, quote, caption } = {}) {
+export async function openDocument(document_, { page, quote, caption, citations, activeIndex } = {}) {
   closeViewer();
   currentDoc = document_;
   pendingQuote = quote || null;
@@ -53,12 +53,40 @@ export async function openDocument(document_, { page, quote, caption } = {}) {
   if (document_.documentURL) source.href = document_.documentURL;
 
   const quoteBar = qs('#viewer-quote');
-  if (quote) {
+  const openable = Array.isArray(citations)
+    ? citations.filter((item) => item?.document?.exists)
+    : [];
+  const currentPos = openable.length > 1
+    ? Math.max(0, openable.findIndex((item, i) => (
+      activeIndex !== undefined ? item.index === activeIndex : i === 0
+    )))
+    : -1;
+
+  if (quote || currentPos >= 0) {
     quoteBar.hidden = false;
-    quoteBar.replaceChildren(
-      el('span', { class: 'label' }, 'Cited text'),
-      el('span', {}, `“${quote}”`),
-    );
+    const nav = currentPos >= 0
+      ? el('div', { class: 'viewer-cite-nav' },
+          el('button', {
+            type: 'button',
+            class: 'icon-btn',
+            'aria-label': 'Previous cited passage',
+            disabled: currentPos <= 0,
+            onclick: () => openCitationAt(openable, currentPos - 1),
+          }, '‹'),
+          el('span', { class: 'viewer-cite-pos' }, `Source ${currentPos + 1} / ${openable.length}`),
+          el('button', {
+            type: 'button',
+            class: 'icon-btn',
+            'aria-label': 'Next cited passage',
+            disabled: currentPos >= openable.length - 1,
+            onclick: () => openCitationAt(openable, currentPos + 1),
+          }, '›'))
+      : null;
+    quoteBar.replaceChildren(...[
+      el('span', { class: 'label' }, currentPos >= 0 ? `Cited [${openable[currentPos].index}]` : 'Cited text'),
+      el('span', { class: 'viewer-quote-text' }, quote ? `“${quote}”` : caption || ''),
+      nav,
+    ].filter(Boolean));
   } else {
     quoteBar.hidden = true;
   }
@@ -72,6 +100,19 @@ export async function openDocument(document_, { page, quote, caption } = {}) {
   } else {
     openHtml(document_, quote);
   }
+}
+
+/** Jump directly to another cited passage from the same chat answer. */
+function openCitationAt(citations, position) {
+  const item = citations[position];
+  if (!item?.document?.exists) return;
+  openDocument(item.document, {
+    page: item.pdfPage,
+    quote: item.exactText,
+    caption: item.pageReference || item.sectionReference,
+    citations,
+    activeIndex: item.index,
+  });
 }
 
 /** Load an archived PDF into the viewer. */
