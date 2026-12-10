@@ -723,6 +723,11 @@ textarea.corpus-control { resize: vertical; }
   border-color: var(--warn); background: color-mix(in srgb, var(--warn-soft) 45%, var(--surface));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
 }
+.chat-rail-subhead { margin-top: 22px; }
+.chat-source-card.is-uncited { border-style: dashed; }
+.chat-source-card.is-uncited blockquote {
+  border-left-color: var(--muted); background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+}
 .chat-source-top { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; }
 .chat-source-num { font-family: var(--mono); font-size: 11.5px; font-weight: 700; color: var(--accent); }
 .chat-source-actor { font-size: 11.5px; font-weight: 600; color: var(--text-2); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

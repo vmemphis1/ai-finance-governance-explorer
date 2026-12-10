@@ -1329,14 +1329,13 @@ def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index
 
     # 1. Explicit out-of-scope institution / regulator.
     if analysis.unknown_entity:
-        firms = ", ".join(sorted(a.label for a in index.actors.values() if a.kind == "firm"))
+        firms = sorted(a.label for a in index.actors.values() if a.kind == "firm")
+        frameworks = sorted(a.label for a in index.actors.values() if a.kind == "regulator")
         return (
             f"**{analysis.unknown_entity}** is not represented in the collected knowledge graph.\n\n"
-            f"The current corpus covers **7 financial institutions** ({firms}) and "
-            f"**{sum(1 for a in index.actors.values() if a.kind == 'regulator')} regulatory and standards frameworks** "
-            f"(including the EU AI Act, NIST AI RMF 1.0, NIST GenAI Profile, APRA CPG 234, ASIC RG 271 & REP 798, "
-            f"OAIC AI Privacy Guidance, Australia's AI Ethics Principles, Australian AI Adoption Guidance, MAS AIRM, FSB, and ISO/IEC 42001 & 23894).\n\n"
-            f"You can also upload additional public documents and evidence snippets on the **Corpus** tab.",
+            f"The current corpus covers **{_count(len(firms), 'financial institution')}** ({_join_names(firms)}) and "
+            f"**{_count(len(frameworks), 'regulatory and standards framework')}** ({_join_names(frameworks)}).\n\n"
+            "You can also upload additional public documents and evidence snippets on the **Corpus** tab.",
             list(STARTER_SUGGESTIONS[:3]),
         )
 
@@ -1359,20 +1358,32 @@ def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index
         ]
         return "\n".join(lines), list(STARTER_SUGGESTIONS[:3])
 
-    # 3. Actors with no extracted evidence snippets yet (e.g. APRA CPG 234, ISO 42001, ISO 23894).
+    # 3. Named firms or frameworks with no evidence that matches (e.g. APRA CPG 234, ISO 42001, ISO 23894).
     if analysis.actors and not records:
         parts = []
+        evidenced = 0
         for actor in analysis.actors:
             desc = actor.description or f"Recorded as a {actor.kind} in {actor.jurisdiction or 'an unspecified jurisdiction'}."
-            extra = ""
-            if actor.documents:
+            passages = sum(1 for r in index.records if any(a.iri == actor.iri for a in r.actors))
+            if passages:
+                evidenced += 1
+                extra = (
+                    f" {_count(passages, 'evidence passage')} {'is' if passages == 1 else 'are'} recorded for it, "
+                    "but none matched this question."
+                )
+            elif actor.documents:
                 doc_names = ", ".join(d["label"] for d in actor.documents)
                 extra = f" An archived source document is linked in the corpus ({doc_names}), though no extracted evidence snippets are recorded for it yet."
             else:
                 extra = " No source document or extracted evidence snippets are currently archived for it in the corpus."
             parts.append(f"- **{actor.label}** ({actor.jurisdiction or 'scope recorded in graph'}): {desc}{extra}")
+        kinds = {a.kind for a in analysis.actors}
+        noun = {frozenset({"firm"}): "firm", frozenset({"regulator"}): "framework"}.get(frozenset(kinds), "firm and framework")
+        n = len(analysis.actors)
+        record_phrase = f"a {noun} record" if n == 1 else f"{n} {noun} records"
+        ending = "but no evidence passage matched it" if evidenced else "with no extracted evidence passages yet"
         return (
-            "The knowledge graph includes a framework record for your query, with no extracted evidence passages yet:\n\n"
+            f"The knowledge graph includes {record_phrase} for your question, {ending}:\n\n"
             + "\n".join(parts),
             [
                 "Which regulatory frameworks explicitly address explainability?",
@@ -1400,12 +1411,21 @@ def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index
 
     # 6. Nothing grounded found in the knowledge graph.
     if not records:
+        firms = sorted(a.label for a in index.actors.values() if a.kind == "firm")
+        evidenced_frameworks = sorted({
+            a.label for r in index.records for a in r.actors if a.kind == "regulator"
+        })
+        frameworks_hint = (
+            f"one of the **{_count(len(evidenced_frameworks), 'regulatory framework')} with evidence passages** "
+            f"({_join_names(evidenced_frameworks)}), "
+            if evidenced_frameworks else ""
+        )
         return (
             "I could not find verified evidence matching that question in the collected knowledge graph.\n\n"
-            "Try asking about one of the **7 covered financial institutions** (ANZ, CBA, Goldman Sachs, HSBC, JPMorgan Chase, NAB, Westpac), "
-            "one of the **regulatory frameworks** (EU AI Act, NIST AI RMF, ASIC RG 271/REP 798, OAIC, MAS AIRM, FSB, Australia's AI Ethics Principles), "
+            f"Try asking about one of the **{_count(len(firms), 'covered financial institution')}** ({_join_names(firms)}), "
+            f"{frameworks_hint}"
             "or a governance topic such as **approval processes**, **governance committees**, **AI definitions**, **model risk terminology**, "
-            "**third-party vendor governance**, **contestability**, **explainability**, **privacy**, or **fairness**.",
+            "**third-party vendor governance**, **contestability**, **explainability**, **privacy** or **fairness**.",
             list(STARTER_SUGGESTIONS[:3]),
         )
 
@@ -1421,8 +1441,8 @@ def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index
     # Opening framing sentence tailored to the question intent & entities.
     actor_names = [a.label for a in analysis.actors]
     if primary_intent:
-        lead = _intent_lead(primary_intent, analysis, records)
-        lines.append(lead)
+        lead = _intent_lead(primary_intent, analysis, records, index)
+        lines.append(_tidy_stops(lead))
     elif len(actor_names) == 1:
         lines.append(f"Here is what the collected knowledge graph records for **{actor_names[0]}** across its archived sources:")
     elif len(actor_names) >= 2:
@@ -1460,7 +1480,7 @@ def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index
     caveat_block = _intent_caveat(primary_intent, analysis, records, index)
     if caveat_block:
         lines.append("")
-        lines.append(caveat_block)
+        lines.append(_tidy_stops(caveat_block))
 
     follow_ups = _suggest_followups(analysis, records, index)
     return "\n".join(lines), follow_ups
@@ -1470,10 +1490,360 @@ def _count(n: int, singular: str, plural: str | None = None) -> str:
     return f"{n} {singular if n == 1 else (plural or singular + 's')}"
 
 
-def _join_names(names: list[str]) -> str:
+def _join_names(names: list[str], conjunction: str = "and") -> str:
     if len(names) <= 1:
         return "".join(names)
-    return f"{', '.join(names[:-1])} and {names[-1]}"
+    return f"{', '.join(names[:-1])} {conjunction} {names[-1]}"
+
+
+def _tidy_stops(text: str) -> str:
+    """Drop the extra full stop when a sentence ends with a name like "JPMorgan Chase & Co."."""
+    return re.sub(r"(?<!\.)\.\.(?!\.)", ".", text)
+
+
+def _record_actors(records: list[EvidenceRecord], kind: str | None = None) -> list[ActorRecord]:
+    """The firms or frameworks behind these records, sorted by name."""
+    found = {a.iri: a for r in records for a in r.actors if kind is None or a.kind == kind}
+    return sorted(found.values(), key=lambda a: a.label)
+
+
+def _scope_phrase(records: list[EvidenceRecord]) -> str:
+    """Describe the sources as "**3 firms** (A, B and C) and **2 frameworks** (X and Y)"."""
+    actors = _record_actors(records)
+    parts = []
+    for kind, noun in (("firm", "firm"), ("regulator", "framework")):
+        names = [a.label for a in actors if a.kind == kind]
+        if names:
+            parts.append(f"**{_count(len(names), noun)}** ({_join_names(names)})")
+    return " and ".join(parts)
+
+
+def _users_noun(users: list[ActorRecord], n: int) -> str:
+    return _count(n, "firm") if all(a.kind == "firm" for a in users) else _count(n, "organisation")
+
+
+def _term_users(records: list[EvidenceRecord]) -> list[tuple[str, list[ActorRecord]]]:
+    """Group the recorded terms by wording, most widely used first, with the actors that use each."""
+    groups: dict[str, tuple[str, list[ActorRecord]]] = {}
+    for rec in records:
+        if not rec.actors:
+            continue
+        for assertion in rec.assertions:
+            term = (assertion.get("usesTerminology") or "").strip()
+            if not term:
+                continue
+            _, users = groups.setdefault(term.lower(), (term, []))
+            if rec.actors[0] not in users:
+                users.append(rec.actors[0])
+    for _, users in groups.values():
+        users.sort(key=lambda a: a.label)
+    return sorted(groups.values(), key=lambda g: (-len(g[1]), g[0].lower()))
+
+
+def _term_listing(terms: list[tuple[str, list[ActorRecord]]]) -> str:
+    return _join_names([f"**“{term}”** ({_join_names([a.label for a in users])})" for term, users in terms])
+
+
+def _risk_term_lead(records: list[EvidenceRecord]) -> str | None:
+    """Opening for the model risk question, built from the terms recorded for each firm."""
+    terms = _term_users(records)
+    if not terms:
+        return None
+    sentences = []
+    top_term, top_users = terms[0]
+    rest = terms
+    if len(top_users) >= 2:
+        sentences.append(
+            f"Across the collected disclosures, the most common risk term is **“{top_term}”**. "
+            f"It is used by **{_users_noun(top_users, len(top_users))}** ({_join_names([a.label for a in top_users])})."
+        )
+        rest = terms[1:]
+        if rest:
+            sentences.append(
+                f"{'The other recorded term is' if len(rest) == 1 else 'Other recorded terms are'} {_term_listing(rest)}."
+            )
+    else:
+        sentences.append(
+            "Across the collected disclosures, no two firms share a recorded risk term. "
+            f"The recorded terms are {_term_listing(rest)}."
+        )
+    with_term = {a.iri for _, users in terms for a in users}
+    without_term = [a.label for a in _record_actors(records, "firm") if a.iri not in with_term]
+    if without_term:
+        sentences.append(
+            f"For {_join_names(without_term)} the graph records a description of the risk rather than a term."
+        )
+    return " ".join(sentences)
+
+
+def _terminology_lead(records: list[EvidenceRecord]) -> str | None:
+    """Opening for the terminology question, showing which recorded terms are shared and which are not."""
+    terms = _term_users(records)
+    if not terms:
+        return None
+    shared = [(t, u) for t, u in terms if len(u) >= 2]
+    single = [(t, u) for t, u in terms if len(u) == 1]
+    all_firms = all(a.kind == "firm" for _, users in terms for a in users)
+    across, one = ("firms", "one firm") if all_firms else ("sources", "one source")
+    sentences = []
+    if len(shared) == 1:
+        term, users = shared[0]
+        sentences.append(
+            f"**“{term}”** is the only recorded term shared across {across}. "
+            f"It is used by **{_users_noun(users, len(users))}** ({_join_names([a.label for a in users])})."
+        )
+    elif shared:
+        sentences.append(f"**{len(shared)} recorded terms** are shared across {across}. They are {_term_listing(shared)}.")
+    else:
+        sentences.append(f"No recorded term is shared across {across}.")
+    if single:
+        if shared:
+            verb = "is" if len(single) == 1 else "are each"
+            sentences.append(f"The other {_count(len(single), 'recorded term')} {verb} used by only {one}:")
+        else:
+            sentences.append(f"Each of the {_count(len(single), 'recorded term')} is used by only {one}:")
+    return " ".join(sentences)
+
+
+# Status words found in a framework's own description, its evidence statuses or its curator notes.
+_FRAMEWORK_STATUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("voluntary", re.compile(r"\bvoluntar(?:y|ily)\b", re.I)),
+    ("non-binding", re.compile(r"\bnot binding\b|\bnon-binding\b", re.I)),
+    ("enacted regulation", re.compile(r"\benacted\b", re.I)),
+    ("a proposal", re.compile(r"\bproposed\b|\bproposal\b|\bconsultation\b", re.I)),
+)
+
+
+def _framework_status(actor: ActorRecord, index: _KnowledgeIndex) -> str | None:
+    """Read whether a framework is recorded as voluntary, non-binding, enacted or proposed.
+
+    The ontology deliberately keeps this in free text, so the most specific text is read first:
+    the framework's own description and evidence statuses, then the curator notes.
+    """
+    own = [r for r in index.records if r.actors and all(a.iri == actor.iri for a in r.actors)]
+    tiers = (
+        [actor.description, *(s for r in own for s in r.statuses)],
+        [actor.comment, *(c for r in own for c in r.comments)],
+    )
+    for texts in tiers:
+        blob = " ".join(t for t in texts if t)
+        for status, pattern in _FRAMEWORK_STATUS_PATTERNS:
+            if pattern.search(blob):
+                return status
+    return None
+
+
+def _framework_statuses(records: list[EvidenceRecord], index: _KnowledgeIndex) -> dict[str | None, list[str]]:
+    grouped: dict[str | None, list[str]] = {}
+    for actor in _record_actors(records, "regulator"):
+        grouped.setdefault(_framework_status(actor, index), []).append(actor.label)
+    return grouped
+
+
+def _explainability_lead(records: list[EvidenceRecord], index: _KnowledgeIndex) -> str:
+    sentences = [f"The knowledge graph records explainability and transparency provisions from {_scope_phrase(records)}."]
+    statuses = _framework_statuses(records, index)
+    for status in ("enacted regulation", "a proposal", "non-binding", "voluntary"):
+        names = statuses.get(status)
+        if names:
+            sentences.append(f"{_join_names(names)} {'is' if len(names) == 1 else 'are'} recorded as {status}.")
+    if statuses.get(None):
+        names = statuses[None]
+        sentences.append(f"No binding status is recorded for {_join_names(names)}.")
+    return " ".join(sentences)
+
+
+def _explainability_scope_note(records: list[EvidenceRecord], index: _KnowledgeIndex) -> str:
+    statuses = _framework_statuses(records, index)
+    sentences = []
+    if statuses.get("voluntary") or statuses.get("non-binding"):
+        sentences.append("Voluntary and non-binding frameworks recommend practices rather than require them.")
+    if statuses.get("enacted regulation"):
+        sentences.append("Enacted regulation applies only within its stated scope.")
+    sentences.append("Whether any of these applies to a specific institution needs a separate legal assessment.")
+    return "**Scope note:** " + " ".join(sentences)
+
+
+def _definition_text(rec: EvidenceRecord) -> str:
+    for assertion in rec.assertions:
+        if assertion.get("definitionText"):
+            return assertion["definitionText"]
+    return rec.snippet.get("exactText") or ""
+
+
+def _word_pairs(text: str) -> set[tuple[str, str]]:
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return set(zip(words, words[1:]))
+
+
+_CLOSE_WORDING_SHARE = 0.6  # share of a firm definition's word pairs that also appear in the framework's
+
+
+def _definition_lead(records: list[EvidenceRecord], index: _KnowledgeIndex) -> str:
+    definitions = [r for r in records if "DefinitionStatement" in r.assertion_classes and r.actors] or records
+    sentences = [
+        f"The knowledge graph records **{_count(len(definitions), 'explicit AI system definition')}** "
+        f"from {_join_names([a.label for a in _record_actors(definitions)])}."
+    ]
+    firm_defs = [r for r in definitions if r.actors[0].kind == "firm"]
+    framework_defs = [r for r in definitions if r.actors[0].kind == "regulator"]
+    followers: dict[str, list[ActorRecord]] = {}
+    for firm_rec in firm_defs:
+        pairs = _word_pairs(_definition_text(firm_rec))
+        if not pairs:
+            continue
+        best: tuple[float, str] | None = None
+        for fw_rec in framework_defs:
+            fw_text = f"{_definition_text(fw_rec)} {fw_rec.snippet.get('exactText') or ''}"
+            share = len(pairs & _word_pairs(fw_text)) / len(pairs)
+            if share >= _CLOSE_WORDING_SHARE and (best is None or share > best[0]):
+                best = (share, fw_rec.actors[0].label)
+        if best and firm_rec.actors[0] not in followers.setdefault(best[1], []):
+            followers[best[1]].append(firm_rec.actors[0])
+
+    policy_refs: dict[str, set[str]] = {}
+    for policy in _formal_policy_links(index) or []:
+        policy_refs.setdefault(policy["firmLabel"], set()).update(policy["frameworks"])
+    for rec in firm_defs:
+        for assertion in rec.assertions:
+            policy_refs.setdefault(rec.actors[0].label, set()).update(assertion.get("referencesFrameworks") or [])
+
+    for framework, firms in followers.items():
+        firms.sort(key=lambda a: a.label)
+        names = [a.label for a in firms]
+        citing = [n for n in names if framework in policy_refs.get(n, set())]
+        if len(names) == 1:
+            sentence = f"The definition of {names[0]} closely follows the wording of the **{framework}** definition"
+        else:
+            sentence = f"The definitions of {_join_names(names)} closely follow the wording of the **{framework}** definition"
+        if not citing:
+            who = "the firm" if len(names) == 1 else ("either firm" if len(names) == 2 else "any of these firms")
+            sentence += f", but the graph records no citation of the {framework} by {who}."
+        elif len(citing) == len(names):
+            sentence += f", and the graph records that {'it cites' if len(names) == 1 else 'each of them cites'} the {framework}."
+        else:
+            sentence += f". The graph records a citation of the {framework} by {_join_names(citing)} only."
+        sentences.append(sentence)
+    return " ".join(sentences)
+
+
+# Links that would state that two governance concepts are the same or nearly the same.
+_EQUIVALENCE_PREDICATES = (OWL.sameAs, OWL.equivalentClass, SKOS.exactMatch, SKOS.closeMatch)
+
+
+def _records_linked_as_equivalent(left: list[EvidenceRecord], right: list[EvidenceRecord], index: _KnowledgeIndex) -> bool:
+    left_nodes = {URIRef(a["value"]) for r in left for a in r.assertions}
+    right_nodes = {URIRef(a["value"]) for r in right for a in r.assertions}
+    g = index.graph
+    for node in left_nodes:
+        for pred in _EQUIVALENCE_PREDICATES:
+            if any(obj in right_nodes for obj in g.objects(node, pred)):
+                return True
+            if any(subj in right_nodes for subj in g.subjects(pred, node)):
+                return True
+    return False
+
+
+def _high_risk_lead(records: list[EvidenceRecord], index: _KnowledgeIndex) -> str:
+    framework_recs = [r for r in records if r.actors and r.actors[0].kind == "regulator"]
+    firm_recs = [r for r in records if r.actors and r.actors[0].kind == "firm"]
+    frameworks = [a.label for a in _record_actors(framework_recs, "regulator")]
+    firms = [a.label for a in _record_actors(firm_recs, "firm")]
+    parts = []
+    if frameworks:
+        parts.append(f"**regulatory high-risk classification** from {_join_names(frameworks)}")
+    if firms:
+        parts.append(f"**internal model tiering** from {_join_names(firms)}")
+    if not parts:
+        return "Evidence-backed findings in the knowledge graph for **high-risk AI vocabulary and model tiering**:"
+    lead = f"The knowledge graph records {' and '.join(parts)}."
+    if frameworks and firms:
+        if _records_linked_as_equivalent(framework_recs, firm_recs, index):
+            lead += " It links them as equivalent concepts:"
+        else:
+            lead += " It records them separately, without asserting legal equivalence between them:"
+    return lead
+
+
+def _status_kinds(records: list[EvidenceRecord]) -> list[str]:
+    """The kind of each recorded statement, taken from the first part of its status."""
+    kinds: list[str] = []
+    for rec in records:
+        for status in rec.statuses[:1]:
+            kind = status.split(";", 1)[0].strip()
+            if kind and kind[:2] != kind[:2].upper():
+                kind = kind[0].lower() + kind[1:]
+            if kind and kind not in kinds:
+                kinds.append(kind)
+    return kinds
+
+
+def _published_policy_note(records: list[EvidenceRecord], index: _KnowledgeIndex) -> str | None:
+    """Separate formal policies with a published page from those only named in a disclosure."""
+    firms = {a.label for a in _record_actors(records, "firm")}
+    policies = [p for p in (_formal_policy_links(index) or []) if p["firmLabel"] in firms]
+    published = [f"*{p['policyLabel']}*" for p in policies if p.get("url")]
+    unpublished = [f"*{p['policyLabel']}*" for p in policies if not p.get("url")]
+    if not unpublished:
+        return None
+    sentences = []
+    if published:
+        sentences.append(f"A published policy page is recorded for {_join_names(published)}.")
+    if len(unpublished) == 1:
+        sentences.append(
+            f"No published page is recorded for {unpublished[0]}, so it should not be treated as a public policy."
+        )
+    else:
+        sentences.append(
+            f"No published page is recorded for {_join_names(unpublished)}, so they should not be treated as public policies."
+        )
+    return "**Epistemic note:** " + " ".join(sentences)
+
+
+_AI_NAMED = re.compile(r"\bAI\b|artificial intelligence", re.I)
+
+
+def _governance_body_note(records: list[EvidenceRecord]) -> str | None:
+    """Point out which recorded bodies are not named as AI bodies, so no AI remit is assumed."""
+    bodies: list[str] = []
+    for rec in records:
+        for assertion in rec.assertions:
+            if "AIGovernanceBody" in assertion.get("classes", ()) and assertion["label"] not in bodies:
+                bodies.append(assertion["label"])
+    if not bodies:
+        return None
+    ai_named = [b for b in bodies if _AI_NAMED.search(b)]
+    others = [b for b in bodies if not _AI_NAMED.search(b)]
+    if not others:
+        return None
+    caution = "so an AI oversight remit should not be assumed unless the disclosure states one."
+    total = _count(len(bodies), "recorded body", "recorded bodies")
+    if not ai_named:
+        return f"**Epistemic note:** None of the {total} has AI in its name, {caution}"
+    one_ai, one_other = len(ai_named) == 1, len(others) == 1
+    return (
+        f"**Epistemic note:** Of the {total}, {len(ai_named)} {'has AI in its' if one_ai else 'have AI in their'} name. "
+        f"{'It is' if one_ai else 'They are'} {_join_names(ai_named)}. "
+        f"The other {len(others)} {'is' if one_other else 'are'} {_join_names(others)}. "
+        f"{'Its name does' if one_other else 'Their names do'} not mention AI, {caution}"
+    )
+
+
+def _hidden_scope_notes(records: list[EvidenceRecord]) -> list[str]:
+    """Curator notes too long to show beside a firm's finding, cut to the sentences about that firm."""
+    notes: list[str] = []
+    for rec in records:
+        if not rec.actors or rec.actors[0].kind != "firm":
+            continue
+        _, caveat = _claim_summary(rec)
+        if not caveat or len(caveat) <= 140:
+            continue
+        aliases = [a for a in rec.actors[0].aliases if len(a) >= 3]
+        for sentence in re.split(r"(?<=[.!?])\s+", caveat):
+            lowered = sentence.lower()
+            if any(_contains_phrase(lowered, alias) for alias in aliases) and sentence not in notes:
+                notes.append(sentence)
+    return notes
 
 
 # Every formal AI governance policy held by a firm, with any framework it explicitly references.
@@ -1482,7 +1852,7 @@ _POLICY_FRAMEWORK_SPARQL = """PREFIX : <https://w3id.org/ai-finance-governance#>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-SELECT DISTINCT ?firm ?policy ?framework
+SELECT DISTINCT ?firm ?policy ?framework ?url
 WHERE {
   ?firm a :FinancialInstitution ;
         :hasGovernancePolicy ?policy .
@@ -1491,18 +1861,22 @@ WHERE {
     ?policy :referencesFramework ?framework .
     ?framework a :RegulatoryFramework .
   }
+  OPTIONAL { ?policy :policyURL ?url }
 }
 """
 
 
 def _formal_policy_links(index: _KnowledgeIndex) -> list[dict[str, Any]] | None:
-    """Return each firm's formal AI policies and the frameworks they reference, or None on error."""
+    """Return each firm's formal AI policies, their published page and the frameworks they reference.
+
+    Returns None if the query fails.
+    """
     res = index.service.run_local(_POLICY_FRAMEWORK_SPARQL)
     if not res.ok:
         return None
     labels = index.service.labels
     policies: dict[str, dict[str, Any]] = {}
-    for firm, policy, framework in res.rows:
+    for firm, policy, framework, url in res.rows:
         if not firm or not policy:
             continue
         entry = policies.setdefault(policy["value"], {
@@ -1510,7 +1884,10 @@ def _formal_policy_links(index: _KnowledgeIndex) -> list[dict[str, Any]] | None:
             "policyLabel": labels.get(policy["value"], curie(policy["value"])),
             "firmLabel": labels.get(firm["value"], curie(firm["value"])),
             "frameworks": [],
+            "url": None,
         })
+        if url and not entry["url"]:
+            entry["url"] = url["value"]
         if framework:
             fw_label = labels.get(framework["value"], curie(framework["value"]))
             if fw_label not in entry["frameworks"]:
@@ -1593,49 +1970,56 @@ def _framework_reference_answer(
     return lines
 
 
-def _intent_lead(intent: IntentSpec, analysis: Analysis, records: list[EvidenceRecord]) -> str:
-    actors_in_res = sorted({a.label for r in records for a in r.actors})
-    firms_in_res = sorted({a.label for r in records for a in r.actors if a.kind == "firm"})
-    regs_in_res = sorted({a.label for r in records for a in r.actors if a.kind == "regulator"})
+def _intent_lead(intent: IntentSpec, analysis: Analysis, records: list[EvidenceRecord], index: _KnowledgeIndex) -> str:
+    actors_in_res = [a.label for a in _record_actors(records)]
+    firms_in_res = [a.label for a in _record_actors(records, "firm")]
 
     if intent.id == "cq01_policy":
-        scope = f" in {', '.join(analysis.jurisdictions)}" if analysis.jurisdictions else ""
-        return f"The knowledge graph records formal or public AI governance policies/frameworks{scope} for **{len(firms_in_res)} institution(s)** ({', '.join(firms_in_res) or ', '.join(actors_in_res)}):"
+        scope = f" in {_join_names(analysis.jurisdictions)}" if analysis.jurisdictions else ""
+        names = firms_in_res or actors_in_res
+        return (
+            f"The knowledge graph records formal or public AI governance policies{scope} for "
+            f"**{_count(len(names), 'institution')}** ({_join_names(names)}):"
+        )
     if intent.id == "cq02_model_risk":
-        return "Across the collected disclosures, firms use differing risk terms—most commonly **“model risk”**, alongside **“Generative AI … operational risk”** and **“Artificial Intelligence Risk”**:"
+        lead = _risk_term_lead(records)
+        if lead:
+            return lead
     if intent.id == "cq03_explainability":
-        return (
-            "The knowledge graph distinguishes between **binding regulatory requirements** (EU AI Act Article 13 for high-risk systems within its scope), "
-            "**voluntary frameworks** (Australia's AI Ethics Principles and NIST AI RMF 1.0), and **firm-level transparency principles**:"
-        )
+        return _explainability_lead(records, index)
     if intent.id == "cq04_definition":
-        return (
-            f"The knowledge graph records **{len(records)} explicit AI system definition(s)** across {', '.join(actors_in_res)}. "
-            "Notably, Westpac's and CBA's public definitions closely mirror the EU AI Act Article 3(1) / OECD wording without citing it:"
-        )
+        return _definition_lead(records, index)
     if intent.id == "cq05_approval":
-        return f"The collected corpus records pre-deployment review, validation, or approval processes for **{len(firms_in_res)} firm(s)** ({', '.join(firms_in_res)}):"
+        return (
+            "The collected corpus records pre-deployment review, validation or approval processes for "
+            f"**{_count(len(firms_in_res), 'firm')}** ({_join_names(firms_in_res)}):"
+        )
     if intent.id == "cq06_governance_body":
-        return f"The knowledge graph records internal AI or model-risk governance bodies for **{len(firms_in_res)} firm(s)** ({', '.join(firms_in_res)}):"
+        return (
+            "The knowledge graph records internal AI or model risk governance bodies for "
+            f"**{_count(len(firms_in_res), 'firm')}** ({_join_names(firms_in_res)}):"
+        )
     if intent.id == "cq08_high_risk":
-        return (
-            "The knowledge graph records **regulatory high-risk classification** alongside **firm-level internal model tiering** "
-            "without asserting legal equivalence between them:"
-        )
+        return _high_risk_lead(records, index)
     if intent.id == "cq09_third_party":
-        parts = []
-        if firms_in_res:
-            parts.append(f"firms ({', '.join(firms_in_res)})")
-        if regs_in_res:
-            parts.append(f"regulators/standards ({', '.join(regs_in_res)})")
-        return f"The knowledge graph records third-party / vendor AI governance evidence across {' and '.join(parts)}:"
-    if intent.id == "cq10_terminology":
-        return "Recorded terminology usages across firms and jurisdictions show where institutions share labels (e.g. *model risk*) versus diverge (*Responsible AI*, *unfair bias and decision-making*, *Generative AI operational risk*):"
-    if intent.id == "topic_contestability":
         return (
-            "The knowledge graph records statements on **contestability, complaints, and challenging AI decisions**—"
-            "separating published firm commitments, consultation proposals, general IDR complaint rules, and conditional statutory rights:"
+            "The knowledge graph records third-party and vendor AI governance evidence from "
+            f"{_scope_phrase(records)}:"
         )
+    if intent.id == "cq10_terminology":
+        lead = _terminology_lead(records)
+        if lead:
+            return lead
+    if intent.id == "topic_contestability":
+        lead = (
+            "The knowledge graph records statements on **contestability, complaints and challenging AI decisions** "
+            f"from {_scope_phrase(records)}."
+        )
+        kinds = _status_kinds(records)
+        examples = [k for k in kinds if k in sorted(kinds, key=len)[:3]]
+        if examples:
+            lead += f" Where a status is recorded, such as {_join_names(examples, 'or')}, it is shown after the finding:"
+        return lead
     if intent.id == "coverage_gaps":
         return "Summary of evidenced policies, governance bodies, and approval processes recorded in the collected corpus:"
     top_score = analysis.intents[0][1] if analysis.intents else 0.0
@@ -1674,31 +2058,22 @@ def _format_bullet(prefix: str, idx_num: int, rec: EvidenceRecord, intent: Inten
 def _intent_caveat(intent: IntentSpec | None, analysis: Analysis, records: list[EvidenceRecord], index: _KnowledgeIndex) -> str | None:
     if not intent:
         return None
+
+    def with_gap(note: str | None, subject: str) -> str | None:
+        gap = _corpus_gap_line(records, index, subject, analysis.jurisdictions)
+        return " ".join(part for part in (note, gap) if part) or None
+
     if intent.id == "cq01_policy" and not analysis.actors:
-        return (
-            "**Epistemic note:** Published principles pages (CBA's public AI approach, Westpac's Responsible AI Principles, HSBC's Principles) "
-            "are distinct from non-public internal policy instruments (such as CBA's named *Group Artificial Intelligence Policy*). "
-            + (_corpus_gap_line(records, index, "formal AI governance policy", analysis.jurisdictions) or "")
-        )
+        return with_gap(_published_policy_note(records, index), "formal AI governance policy")
     if intent.id == "cq05_approval" and not analysis.actors:
-        return _corpus_gap_line(records, index, "AI deployment approval or pre-use review process", analysis.jurisdictions)
+        return with_gap(None, "AI deployment approval or pre-use review process")
     if intent.id == "cq06_governance_body" and not analysis.actors:
-        return (
-            "**Epistemic note:** Some 2024 disclosures name a general model-risk committee without stating an explicit AI oversight remit "
-            "(for example, CBA's 2024 MRGC listing versus its 2025 *AI Risk Committee* listing). "
-            + (_corpus_gap_line(records, index, "AI governance body", analysis.jurisdictions) or "")
-        )
+        return with_gap(_governance_body_note(records), "AI governance body")
     if intent.id == "cq03_explainability":
-        return (
-            "**Scope note:** Australia's AI Ethics Principles and NIST AI RMF 1.0 are voluntary frameworks; EU AI Act Article 13 "
-            "applies to high-risk AI systems within its statutory scope. Applicability to any specific institution requires separate legal assessment."
-        )
+        return _explainability_scope_note(records, index)
     if intent.id == "cq09_third_party" and not analysis.actors:
-        return (
-            "**Scope note:** NAB's 2024 passage covers data shared with third parties in an AI/ML context rather than governance of third-party AI systems as such, "
-            "so it is not equivalent to HSBC's externally enabled AI controls. "
-            + (_corpus_gap_line(records, index, "firm third-party AI governance practice", analysis.jurisdictions) or "")
-        )
+        notes = _hidden_scope_notes(records)
+        return with_gap("**Scope note:** " + " ".join(notes) if notes else None, "firm third-party AI governance practice")
     if intent.id == "coverage_gaps":
         # Run live coverage-gaps SPARQL to report exact yes / not verified matrix.
         q = index.pack_by_id.get("coverage-gaps")
@@ -1709,7 +2084,10 @@ def _intent_caveat(intent: IntentSpec | None, analysis: Analysis, records: list[
                     f"- **{row[0]['value']}**: formal policy = `{row[1]['value']}`, governance body = `{row[2]['value']}`, approval process = `{row[3]['value']}`"
                     for row in res.rows
                 ]
-                return "**Coverage across all 7 institutions** (`not verified` means not evidenced in collected sources, not absent):\n" + "\n".join(rows_md)
+                return (
+                    f"**Coverage across all {_count(len(res.rows), 'institution')}** "
+                    "(`not verified` means not evidenced in collected sources, not absent):\n" + "\n".join(rows_md)
+                )
     return None
 
 
@@ -1744,7 +2122,8 @@ def _suggest_followups(analysis: Analysis, records: list[EvidenceRecord], index:
             suggestions.append("What term does each firm use for model risk?")
         elif primary_intent.id == "cq06_governance_body":
             suggestions.append("Which firms describe a pre-deployment approval process?")
-            suggestions.append("Show coverage gaps across all seven financial institutions.")
+            firm_count = sum(1 for a in index.actors.values() if a.kind == "firm")
+            suggestions.append(f"Show coverage gaps across all {firm_count} financial institutions.")
 
     # Fill up to 3 distinct helpful follow-ups.
     for fallback in STARTER_SUGGESTIONS:
@@ -2508,6 +2887,13 @@ def prepare_retrieval(service: GraphService, payload: dict[str, Any]) -> dict[st
     }
 
 
+def _mark_inline_citations(answer: str, citations: list[dict[str, Any]]) -> None:
+    """Mark as cited only the passages the answer refers to with an inline [n]."""
+    cited_in_text = {int(n) for n in re.findall(r"\[(\d+)\]", answer)}
+    for c in citations:
+        c["cited"] = c["index"] in cited_in_text
+
+
 def complete_response(prepared: dict[str, Any], started_at: float) -> dict[str, Any]:
     """Finalize the answer outside the graph lock (running optional local LLM if requested)."""
     engine = prepared["engine"]
@@ -2552,13 +2938,9 @@ def complete_response(prepared: dict[str, Any], started_at: float) -> dict[str, 
             used_cost = "$0 · local"
         except Exception as exc:
             fallback_notice = f"Local LLM unavailable ({exc}); answered with Built-in Graph QA instead."
-            for c in citations:
-                c["cited"] = True
+            _mark_inline_citations(answer, citations)
     else:
-        # Mark which citations appear inline in the built-in answer.
-        cited_in_text = {int(n) for n in re.findall(r"\[(\d+)\]", answer)}
-        for c in citations:
-            c["cited"] = (c["index"] in cited_in_text) if cited_in_text else True
+        _mark_inline_citations(answer, citations)
 
     trace = dict(prepared["trace"])
     trace["elapsedMs"] = round((time.perf_counter() - started_at) * 1000, 1)

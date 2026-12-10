@@ -166,11 +166,69 @@ class ChatEngineTests(unittest.TestCase):
         unknown = self.ask('What does Barclays say about AI governance?')
         self.assertEqual(unknown['citations'], [])
         self.assertIn('not represented', unknown['answer'].lower())
+        # The coverage lists come from the graph, not from fixed wording.
+        index = chat._get_index(self.service)
+        firms = sorted(a.label for a in index.actors.values() if a.kind == 'firm')
+        frameworks = sorted(a.label for a in index.actors.values() if a.kind == 'regulator')
+        self.assertIn(f'**{len(firms)} financial institutions** ({chat._join_names(firms)})', unknown['answer'])
+        self.assertIn(f'**{len(frameworks)} regulatory and standards frameworks** ({chat._join_names(frameworks)})', unknown['answer'])
+
+        nothing = self.ask('What is the weather in Paris?')
+        self.assertEqual(nothing['citations'], [])
+        self.assertIn(f'**{len(firms)} covered financial institutions** ({chat._join_names(firms)})', nothing['answer'])
 
         apra = self.ask('Tell me about APRA CPG 234')
         self.assertEqual(apra['citations'], [])
         self.assertIn('APRA CPG 234', apra['answer'])
         self.assertIn('no extracted evidence snippets', apra['answer'].lower())
+
+
+    def test_opening_lines_and_notes_are_built_from_the_graph(self):
+        """Leads and notes describe what the graph records, so they follow changes to the corpus."""
+        def supports(response, predicate):
+            return [c for c in response['citations'] if any(predicate(s) for s in c['supports'])]
+
+        risk = self.ask('What term does each firm use for model risk?')
+        users = sorted({
+            c['actors'][0]['label']
+            for c in supports(risk, lambda s: (s.get('usesTerminology') or '').lower() == 'model risk')
+        })
+        self.assertGreaterEqual(len(users), 2)
+        self.assertIn(
+            f"the most common risk term is **“model risk”**. It is used by **{len(users)} firms** ({chat._join_names(users)})",
+            risk['answer'])
+        self.assertNotIn('Artificial Intelligence Risk”**', risk['answer'])
+
+        definitions = self.ask('How do banks and regulators define an AI system?')
+        self.assertIn(
+            'The definitions of Commonwealth Bank of Australia and Westpac Banking Corporation closely follow '
+            'the wording of the **EU AI Act** definition, but the graph records no citation of the EU AI Act',
+            definitions['answer'])
+        self.assertNotIn('OECD', definitions['answer'])
+
+        explain = self.ask('Which regulatory frameworks explicitly require an AI explainability obligation?')
+        self.assertIn('EU AI Act is recorded as enacted regulation.', explain['answer'])
+        self.assertIn("Australia's AI Ethics Principles and NIST AI RMF 1.0 are recorded as voluntary.", explain['answer'])
+
+        bodies = self.ask('Which governance bodies oversee AI risk at each firm?')
+        names = list(dict.fromkeys(
+            s['label'] for c in bodies['citations'] for s in c['supports'] if 'AIGovernanceBody' in s['classes']
+        ))
+        ai_named = [n for n in names if re.search(r'\bAI\b|artificial intelligence', n, re.I)]
+        self.assertTrue(ai_named and len(ai_named) < len(names), names)
+        self.assertIn(f'Of the {len(names)} recorded bodies, {len(ai_named)} have AI in their name.', bodies['answer'])
+        self.assertNotIn('MRGC listing versus', bodies['answer'])
+
+        third = self.ask('Which firms address third-party AI vendor governance, and what do regulators say?')
+        self.assertIn("**Scope note:** NAB's statement governs data shared with third parties", third['answer'])
+        self.assertNotIn('Weaker than the HSBC finding', third['answer'])
+
+        policies = self.ask('Which firms have published a formal AI governance policy?')
+        self.assertIn('No published page is recorded for *CBA Group Artificial Intelligence Policy*', policies['answer'])
+
+        firms = sum(1 for a in chat._get_index(self.service).actors.values() if a.kind == 'firm')
+        coverage = self.ask('Show coverage gaps across all seven financial institutions.')
+        self.assertIn(f'**Coverage across all {firms} institutions**', coverage['answer'])
 
 
 class CitationSupportCheckTests(unittest.TestCase):
@@ -472,6 +530,11 @@ class ChatLocalLLMAndAPITests(unittest.TestCase):
         self.assertTrue(new_citation['cited'])
         self.assertIn('also reference external frameworks in other public disclosures', after['answer'])
 
+        # The policy note on the formal policy question picks up the new published page too.
+        policy_answer = chat.answer_question(self.service, {'message': 'Which firms have published a formal AI governance policy?'})
+        note = next(line for line in policy_answer['answer'].splitlines() if line.startswith('**Epistemic note:**'))
+        self.assertIn('*ANZ Group AI Policy*', note.split('No published page')[0])
+
     def test_unreachable_local_llm_falls_back_gracefully_to_builtin(self):
         """If Ollama is not running, the chat falls back cleanly to Built-in Graph QA."""
         res = chat.answer_question(self.service, {
@@ -483,6 +546,8 @@ class ChatLocalLLMAndAPITests(unittest.TestCase):
         self.assertEqual(res['engine']['id'], 'builtin')
         self.assertIsNotNone(res['engine']['fallbackNotice'])
         self.assertTrue(res['citations'])
+        inline = {int(n) for n in re.findall(r'\[(\d+)\]', res['answer'])}
+        self.assertEqual({c['index'] for c in res['citations'] if c['cited']}, inline)
 
 
 class ChatFormatJSTests(unittest.TestCase):

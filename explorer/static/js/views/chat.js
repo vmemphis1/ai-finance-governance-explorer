@@ -20,7 +20,13 @@ function openCitation(citation, allCitations = []) {
     caption: citation.pageReference || citation.sectionReference,
     citations: allCitations,
     activeIndex: citation.index,
+    quoteLabel: citation.cited === false ? 'Retrieved text' : undefined,
   });
+}
+
+/** Keep only the passages the answer refers to inline. */
+function citedOnly(citations) {
+  return (citations || []).filter((citation) => citation.cited !== false);
 }
 
 /** Format the compact badge label for the currently selected $0 engine. */
@@ -393,71 +399,90 @@ export async function render(container, params = {}) {
       return;
     }
 
-    const citations = activeMsg.citations || [];
+    const retrieved = activeMsg.citations || [];
+    const cited = citedOnly(retrieved);
+    const uncited = retrieved.filter((citation) => citation.cited === false);
     rail.append(
       el('div', { class: 'chat-rail-head' },
-        el('h3', {}, citations.length ? `Cited sources (${citations.length})` : 'Cited sources'),
+        el('h3', {}, cited.length ? `Cited sources (${cited.length})` : 'Cited sources'),
         el('span', { class: 'muted' },
           activeMsg.question ? truncate(activeMsg.question, 42) : 'Selected answer')));
 
-    if (!citations.length) {
+    if (!retrieved.length) {
+      const cov = chatState.status?.coverage;
       rail.append(el('div', { class: 'chat-rail-empty' },
-        el('p', {}, 'No archived evidence passages matched this turn. Try asking about one of the 7 covered firms or 14 regulatory frameworks.')));
+        el('p', {}, 'No archived evidence passages matched this turn.'
+          + (cov ? ` Try asking about one of the ${cov.firms} covered firms or ${cov.frameworks} regulatory frameworks.` : ''))));
       return;
     }
 
-    const list = el('div', { class: 'chat-source-list' });
-    for (const citation of citations) {
-      const doc = citation.document;
-      const actorNames = (citation.actors || []).map((a) => a.label).join(', ');
-      const primaryTarget = citation.supports?.[0];
-      const statusText = citation.statuses?.[0] || (
-        citation.confidenceBand && citation.confidenceBand !== 'high' && citation.confidenceBand !== 'unrated'
-          ? citation.confidenceLevel
-          : null
-      );
-
-      const card = el('article', {
-        class: `chat-source-card${hoveredCitation === citation.index ? ' is-highlighted' : ''}`,
-        dataset: { citationIndex: String(citation.index) },
-      },
-        el('div', { class: 'chat-source-top' },
-          el('span', { class: 'chat-source-num' }, `[${citation.index}]`),
-          actorNames ? el('span', { class: 'chat-source-actor' }, actorNames) : null,
-          doc?.format ? el('span', { class: 'document-format' }, doc.format.toUpperCase()) : null),
-        el('div', { class: 'chat-source-doc' }, doc?.label || 'Archived source'),
-        el('div', { class: 'snippet-meta' },
-          el('strong', { class: 'chat-source-page' }, citation.pageReference || 'Page not recorded'),
-          citation.sectionReference ? el('span', {}, '·') : null,
-          citation.sectionReference ? el('em', {}, citation.sectionReference) : null),
-        citation.exactText ? el('blockquote', {}, `“${citation.exactText}”`) : null,
-        statusText ? el('div', { class: 'chat-source-status' }, statusText) : null,
-        el('div', { class: 'snippet-actions' },
-          doc?.exists
-            ? el('button', {
-                type: 'button',
-                class: 'primary-btn chat-open-page-btn',
-                onclick: () => openCitation(citation, citations),
-              }, openPageLabel(citation))
-            : null,
-          primaryTarget
-            ? el('button', {
-                type: 'button',
-                class: 'ghost-btn',
-                onclick: () => openInspector(primaryTarget.value, { scrollTo: 'evidence' }),
-              }, 'Inspect in graph')
-            : null,
-          doc?.documentURL
-            ? el('a', {
-                class: 'ghost-btn',
-                href: doc.documentURL,
-                target: '_blank',
-                rel: 'noopener',
-              }, 'Source ↗')
-            : null));
-      list.append(card);
+    if (cited.length) {
+      rail.append(el('div', { class: 'chat-source-list' },
+        cited.map((citation) => sourceCard(citation, cited))));
+    } else {
+      rail.append(el('div', { class: 'chat-rail-empty' },
+        el('p', {}, 'This answer does not cite any of the retrieved passages.')));
     }
-    rail.append(list);
+
+    if (uncited.length) {
+      rail.append(
+        el('div', { class: 'chat-rail-head chat-rail-subhead' },
+          el('h3', {}, `Retrieved but not cited (${uncited.length})`)),
+        el('div', { class: 'chat-source-list' },
+          uncited.map((citation) => sourceCard(citation, [citation]))));
+    }
+  }
+
+  /** Build one source card. Prev and next in the viewer step through stepList. */
+  function sourceCard(citation, stepList) {
+    const doc = citation.document;
+    const actorNames = (citation.actors || []).map((a) => a.label).join(', ');
+    const primaryTarget = citation.supports?.[0];
+    const isCited = citation.cited !== false;
+    const statusText = citation.statuses?.[0] || (
+      citation.confidenceBand && citation.confidenceBand !== 'high' && citation.confidenceBand !== 'unrated'
+        ? citation.confidenceLevel
+        : null
+    );
+
+    return el('article', {
+      class: `chat-source-card${isCited ? '' : ' is-uncited'}${hoveredCitation === citation.index ? ' is-highlighted' : ''}`,
+      dataset: { citationIndex: String(citation.index) },
+    },
+      el('div', { class: 'chat-source-top' },
+        isCited ? el('span', { class: 'chat-source-num' }, `[${citation.index}]`) : null,
+        actorNames ? el('span', { class: 'chat-source-actor' }, actorNames) : null,
+        doc?.format ? el('span', { class: 'document-format' }, doc.format.toUpperCase()) : null),
+      el('div', { class: 'chat-source-doc' }, doc?.label || 'Archived source'),
+      el('div', { class: 'snippet-meta' },
+        el('strong', { class: 'chat-source-page' }, citation.pageReference || 'Page not recorded'),
+        citation.sectionReference ? el('span', {}, '·') : null,
+        citation.sectionReference ? el('em', {}, citation.sectionReference) : null),
+      citation.exactText ? el('blockquote', {}, `“${citation.exactText}”`) : null,
+      statusText ? el('div', { class: 'chat-source-status' }, statusText) : null,
+      el('div', { class: 'snippet-actions' },
+        doc?.exists
+          ? el('button', {
+              type: 'button',
+              class: 'primary-btn chat-open-page-btn',
+              onclick: () => openCitation(citation, stepList),
+            }, openPageLabel(citation))
+          : null,
+        primaryTarget
+          ? el('button', {
+              type: 'button',
+              class: 'ghost-btn',
+              onclick: () => openInspector(primaryTarget.value, { scrollTo: 'evidence' }),
+            }, 'Inspect in graph')
+          : null,
+        doc?.documentURL
+          ? el('a', {
+              class: 'ghost-btn',
+              href: doc.documentURL,
+              target: '_blank',
+              rel: 'noopener',
+            }, 'Source ↗')
+          : null));
   }
 
   /** Render the full message thread (or empty welcome state with starter prompts). */
@@ -514,7 +539,7 @@ export async function render(container, params = {}) {
 
       const selected = msg.id === chatState.selectedMessageId
         || (!chatState.selectedMessageId && msg.id === lastAssistant?.id);
-      const citations = msg.citations || [];
+      const citations = citedOnly(msg.citations);
 
       const inlineStrip = citations.length
         ? el('div', { class: 'chat-inline-cites', 'aria-label': 'Cited pages' },
