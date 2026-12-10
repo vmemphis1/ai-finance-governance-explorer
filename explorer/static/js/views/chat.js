@@ -48,6 +48,14 @@ function renderInlineTokens(tokens, citationMap, allCitations, onHoverCitation) 
       nodes.push(el('em', {}, token.value));
     } else if (token.type === 'code') {
       nodes.push(el('code', { class: 'curie' }, token.value));
+    } else if (token.type === 'unverified') {
+      const tip = 'No retrieved passage supports this statement, so its citation was removed.';
+      nodes.push(' ', el('span', {
+        class: 'chat-unverified-pill',
+        title: tip,
+        tabindex: '0',
+        'aria-label': `Unverified. ${tip}`,
+      }, 'Unverified'));
     } else if (token.type === 'citation') {
       const citation = citationMap.get(token.index);
       if (!citation) {
@@ -619,6 +627,9 @@ export async function render(container, params = {}) {
         msg.engine?.fallbackNotice
           ? el('div', { class: 'banner warn chat-fallback-note' }, msg.engine.fallbackNotice)
           : null,
+        msg.citationCheck?.notice
+          ? el('div', { class: 'banner warn chat-fallback-note', role: 'status' }, msg.citationCheck.notice)
+          : null,
         renderAnswerBody(msg.content, citations, setHoveredCitation),
         inlineStrip,
         traceDisclosure);
@@ -694,6 +705,7 @@ export async function render(container, params = {}) {
           content: response.answer,
           citations: response.citations || [],
           engine: response.engine,
+          citationCheck: response.citationCheck || null,
           trace: response.trace,
           followUps: response.followUps || [],
         };

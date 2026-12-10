@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -86,6 +87,25 @@ class ChatEngineTests(unittest.TestCase):
         self.assertEqual(res['trace']['sparqlRows'], 0)
         actors = {a['label'] for c in res['citations'] for a in c['actors']}
         self.assertTrue({'ANZ Banking Group', 'National Australia Bank'} <= actors, actors)
+        # The opening counts come from the graph, not from fixed wording.
+        policies = chat._formal_policy_links(chat._get_index(self.service))
+        firms = {p['firmLabel'] for p in policies}
+        self.assertIn(f"**{len(policies)} formal policies** recorded for **{len(firms)} firms**", res['answer'])
+        self.assertIn(f"**{len(actors)} firms**", res['answer'])
+        self.assertNotIn('ten pages', res['answer'])
+
+    def test_builtin_answers_pass_the_citation_support_check_unchanged(self):
+        """Grounded built-in answers are the reference case: the check must not flag them."""
+        index = chat._get_index(self.service)
+        for question in chat.STARTER_SUGGESTIONS:
+            with self.subTest(question=question):
+                prepared = chat.prepare_retrieval(self.service, {'message': question})
+                text, cited, report = chat._check_citations(
+                    prepared['builtin_answer'], prepared['support_profiles'], index)
+                self.assertGreater(report.checked, 0)
+                self.assertEqual((report.moved, report.removed, report.unverified), (0, 0, 0), text)
+                self.assertEqual(text, prepared['builtin_answer'].strip())
+
 
     def test_cq03_explainability_distinguishes_binding_from_voluntary(self):
         """Explainability query returns EU Art 13 (p. 59), NIST (p. 21), and AU Ethics Principles."""
@@ -151,6 +171,79 @@ class ChatEngineTests(unittest.TestCase):
         self.assertEqual(apra['citations'], [])
         self.assertIn('APRA CPG 234', apra['answer'])
         self.assertIn('no extracted evidence snippets', apra['answer'].lower())
+
+
+class CitationSupportCheckTests(unittest.TestCase):
+    """Each citation must point to a passage that supports its sentence, not just exist."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.service = GraphService()
+        cls.index = chat._get_index(cls.service)
+        names = (
+            'JPMorganApproval2025Evidence',      # [1] JPMorgan: MRGR reviews models before use
+            'HSBC2024AIModelReviewEvidence',     # [2] HSBC: risk teams review AI models
+            'WestpacContestabilityEvidence',     # [3] Westpac: mechanisms to challenge AI outcomes
+            'HSBCChallengeEvidence',             # [4] HSBC: forums for challenging AI
+            'ASICComplaintTimeframeEvidence',    # [5] ASIC RG 271: 30 calendar days
+        )
+        cls.profiles = {n: cls.index.support_profiles[str(A[name])] for n, name in enumerate(names, 1)}
+
+    def check(self, text):
+        return chat._check_citations(text, self.profiles, self.index)
+
+    def test_supported_citations_are_kept_as_written(self):
+        text = (
+            'JPMorgan reviews and approves new models before use, although exceptions may be granted [1]. '
+            'Westpac says people should be able to challenge AI outcomes that significantly affect them [3] '
+            'and HSBC provides forums for questioning the design or use of AI [4].'
+        )
+        out, cited, report = self.check(text)
+        self.assertEqual(out, text)
+        self.assertEqual(cited, {1, 3, 4})
+        self.assertEqual((report.supported, report.moved, report.removed), (3, 0, 0))
+        self.assertIsNone(report.notice())
+
+    def test_citation_to_another_firms_passage_is_moved_to_the_supporting_one(self):
+        out, cited, report = self.check('HSBC says AI models are reviewed by its risk teams [1].')
+        self.assertEqual(out, 'HSBC says AI models are reviewed by its risk teams [2].')
+        self.assertEqual(cited, {2})
+        self.assertEqual(report.moved, 1)
+        self.assertIn('now points to one that does', report.notice())
+
+    def test_wrong_number_in_claim_is_not_supported(self):
+        out, cited, report = self.check('Under ASIC RG 271, firms must respond to complaints within 45 calendar days [5].')
+        self.assertTrue(out.endswith(f'{chat.UNVERIFIED_MARK}.'), out)
+        self.assertEqual(cited, set())
+        self.assertEqual((report.removed, report.unverified), (1, 1))
+        self.assertIn('marked as unverified', report.notice())
+
+        out, cited, _ = self.check('Under ASIC RG 271, firms must respond to complaints within 30 calendar days [2].')
+        self.assertEqual(cited, {5}, out)
+
+    def test_unrelated_and_out_of_range_citations_are_flagged(self):
+        out, cited, report = self.check('Banks must publish quarterly carbon emission reports [3]. Fake cite [99].')
+        self.assertEqual(out, f'Banks must publish quarterly carbon emission reports {chat.UNVERIFIED_MARK}. Fake cite {chat.UNVERIFIED_MARK}.')
+        self.assertEqual(cited, set())
+        self.assertEqual(report.unverified, 2)
+
+    def test_only_the_unsupported_part_of_a_group_is_removed(self):
+        out, cited, report = self.check('Westpac wants mechanisms to challenge AI outcomes [3, 5].')
+        self.assertEqual(out, 'Westpac wants mechanisms to challenge AI outcomes [3].')
+        self.assertEqual((report.supported, report.removed, report.unverified), (1, 1, 0))
+        self.assertEqual(report.notice(), '1 citation was removed because its passage does not support the statement.')
+
+    def test_uncited_answer_lists_only_supporting_sources(self):
+        out, cited, report = self.check(
+            'HSBC provides forums for challenging the design and use of AI. The weather in Sydney is sunny.')
+        self.assertTrue(out.endswith('Sources: [4]'), out)
+        self.assertEqual(cited, {4})
+        self.assertTrue(report.uncited_answer)
+
+        out, cited, report = self.check('The weather in Sydney is sunny. Cricket is popular in summer.')
+        self.assertNotIn('Sources', out)
+        self.assertEqual(cited, set())
+        self.assertIn('none of its statements', report.notice())
 
 
 class ChatLocalLLMAndAPITests(unittest.TestCase):
@@ -238,60 +331,146 @@ class ChatLocalLLMAndAPITests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn('localhost', err['error'].lower())
 
-    def test_ollama_local_llm_verifies_citations_and_strips_hallucinated_indices(self):
-        """Mocked local Ollama server receives grounded evidence and invalid [99] is stripped."""
+    def start_mock_ollama(self, make_reply):
+        """Serve a fake local Ollama whose reply is built from the evidence it is sent."""
         seen = {}
 
         class MockOllama(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
-            def do_GET(self):
-                if self.path == '/api/tags':
-                    body = json.dumps({'models': [{'name': 'llama3.2:latest'}]}).encode()
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/json')
-                    self.send_header('Content-Length', str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-            def do_POST(self):
-                length = int(self.headers.get('Content-Length') or 0)
-                seen['request'] = json.loads(self.rfile.read(length).decode())
-                reply = 'JPMorgan reviews models before use, with exceptions allowed [1]. Fake cite [99].'
-                body = json.dumps({'message': {'role': 'assistant', 'content': reply}}).encode()
+            def send_json(self, payload):
+                body = json.dumps(payload).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_GET(self):
+                if self.path == '/api/tags':
+                    self.send_json({'models': [{'name': 'llama3.2:latest'}]})
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                seen['request'] = json.loads(self.rfile.read(length).decode())
+                prompt = seen['request']['messages'][-1]['content']
+                # Map each numbered evidence block to its actor, as a model would read it.
+                actors = {int(n): label for n, label in re.findall(r'^\[(\d+)\] Actor: (.+?) \(', prompt, re.M)}
+                self.send_json({'message': {'role': 'assistant', 'content': make_reply(actors)}})
+
         httpd = HTTPServer(('127.0.0.1', 0), MockOllama)
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(httpd.shutdown)
         self.addCleanup(httpd.server_close)
+        return f'http://127.0.0.1:{httpd.server_port}', seen
 
-        url = f'http://127.0.0.1:{httpd.server_port}'
+    def ask_ollama(self, url, message='Which firms describe a review or approval process before deploying an AI system?'):
+        return chat.answer_question(self.service, {
+            'message': message, 'engine': 'ollama', 'model': 'llama3.2:latest', 'localUrl': url,
+        })
+
+    def test_ollama_local_llm_verifies_citations_and_strips_hallucinated_indices(self):
+        """Mocked local Ollama server receives grounded evidence and invalid [99] is flagged."""
+        url, seen = self.start_mock_ollama(
+            lambda actors: 'JPMorgan reviews models before use, with exceptions allowed [1]. Fake cite [99].')
         probe = chat.probe_ollama(url)
         self.assertTrue(probe['available'])
         self.assertEqual(probe['models'], ['llama3.2:latest'])
 
-        res = chat.answer_question(self.service, {
-            'message': 'Which firms describe a review or approval process before deploying an AI system?',
-            'engine': 'ollama',
-            'model': 'llama3.2:latest',
-            'localUrl': url,
-        })
+        res = self.ask_ollama(url)
         self.assertEqual(res['engine']['id'], 'ollama')
         self.assertEqual(res['engine']['model'], 'llama3.2:latest')
         self.assertIsNone(res['engine']['fallbackNotice'])
         self.assertIn('[1]', res['answer'])
         self.assertNotIn('[99]', res['answer'])
+        self.assertIn(f'Fake cite {chat.UNVERIFIED_MARK}', res['answer'])
         self.assertTrue(res['citations'][0]['cited'])
+        self.assertEqual(res['citationCheck']['unverified'], 1)
+        self.assertTrue(res['citationCheck']['notice'])
         # Confirm the prompt sent to Ollama actually carried exact verbatim evidence quotes.
         user_prompt = seen['request']['messages'][-1]['content']
         self.assertIn('Exact verbatim quote:', user_prompt)
+
+    def test_ollama_citations_to_the_wrong_passage_are_moved_or_flagged(self):
+        """A citation in range but pointing at another firm's passage is not accepted."""
+        numbers = {}
+
+        def swapped_reply(actors):
+            jpm = min(n for n, label in actors.items() if label.startswith('JPMorgan'))
+            hsbc = min(n for n, label in actors.items() if label.startswith('HSBC'))
+            numbers.update(jpm=jpm, hsbc=hsbc)
+            return (
+                f'HSBC says models using AI are reviewed by the relevant risk teams [{jpm}]. '
+                f'JPMorgan MRGR reviews and approves new models before use [{hsbc}]. '
+                f'Every bank publishes quarterly carbon emission reports [{jpm}].'
+            )
+
+        url, _ = self.start_mock_ollama(swapped_reply)
+        res = self.ask_ollama(url)
+        self.assertEqual(res['engine']['id'], 'ollama')
+        by_index = {c['index']: c for c in res['citations']}
+        sentences = res['answer'].split('. ')
+        hsbc_cite = int(re.search(r'\[(\d+)\]', sentences[0]).group(1))
+        jpm_cite = int(re.search(r'\[(\d+)\]', sentences[1]).group(1))
+        self.assertEqual(by_index[hsbc_cite]['actors'][0]['label'], 'HSBC Holdings plc')
+        self.assertTrue(by_index[jpm_cite]['actors'][0]['label'].startswith('JPMorgan'))
+        self.assertIn(chat.UNVERIFIED_MARK, sentences[2])
+        self.assertEqual(res['citationCheck']['moved'], 2)
+        self.assertEqual(res['citationCheck']['unverified'], 1)
+        cited = {c['index'] for c in res['citations'] if c['cited']}
+        self.assertEqual(cited, {hsbc_cite, jpm_cite})
+
+    def test_ollama_answer_without_citations_lists_only_supporting_sources(self):
+        """A model that cites nothing gets a sources line built from checked passages only."""
+        url, _ = self.start_mock_ollama(
+            lambda actors: 'HSBC says models using AI are reviewed by the relevant risk teams and monitored by the business.')
+        res = self.ask_ollama(url)
+        self.assertRegex(res['answer'], r'Sources: \[\d+\]$')
+        cited = [c for c in res['citations'] if c['cited']]
+        self.assertEqual([c['actors'][0]['label'] for c in cited], ['HSBC Holdings plc'])
+        self.assertTrue(res['citationCheck']['notice'])
+
+    def test_framework_answer_follows_policy_framework_links_added_through_corpus(self):
+        """CQ7's opening reflects the live graph after a policy that cites a framework is added."""
+        question = "Which international AI governance frameworks are explicitly referenced in each firm's AI policy?"
+        before = chat.answer_question(self.service, {'message': question})
+        self.assertIn("No firm's **formal AI governance policy**", before['answer'])
+
+        quote = 'This policy applies the NIST AI Risk Management Framework to every AI system we deploy.'
+        saved = corpus.save_document(self.service, {
+            'title': 'ANZ Group AI Policy 2026',
+            'documentClass': str(A.FirmAIGovernanceDisclosure),
+            'documentType': 'Policy',
+            'documentDate': '2026',
+            'owner': {'iri': str(A.ANZ)},
+            'file': {'name': 'policy.html', 'content': base64.b64encode(f'<html><body><p>{quote}</p></body></html>'.encode()).decode()},
+            'snippets': [{
+                'exactText': quote,
+                'pageReference': 'Not paginated',
+                'sectionReference': 'Scope',
+                'target': {
+                    'classIri': str(A.AIGovernancePolicy),
+                    'label': 'ANZ Group AI Policy',
+                    'details': {str(A.policyURL): 'https://example.invalid/anz-ai-policy'},
+                    'links': [
+                        {'property': str(A.hasGovernancePolicy), 'direction': 'in', 'target': '@owner'},
+                        {'property': str(A.referencesFramework), 'direction': 'out', 'target': str(A.NIST_AI_RMF)},
+                    ],
+                },
+            }],
+        })
+        after = chat.answer_question(self.service, {'message': question})
+        self.assertNotIn("No firm's", after['answer'])
+        self.assertEqual(after['trace']['sparqlRows'], 1)
+        self.assertIn('**1 of the 5 formal AI governance policies**', after['answer'])
+        policy_line = next(line for line in after['answer'].splitlines() if 'ANZ Group AI Policy' in line)
+        self.assertIn('**NIST AI RMF 1.0**', policy_line)
+        new_citation = next(c for c in after['citations'] if c['iri'] == saved['snippets'][0])
+        self.assertIn(f"[{new_citation['index']}]", policy_line)
+        self.assertTrue(new_citation['cited'])
+        self.assertIn('also reference external frameworks in other public disclosures', after['answer'])
 
     def test_unreachable_local_llm_falls_back_gracefully_to_builtin(self):
         """If Ollama is not running, the chat falls back cleanly to Built-in Graph QA."""
@@ -323,6 +502,10 @@ assert.deepEqual(tokens.map((t) => t.type), ['strong', 'text', 'citation', 'cita
 assert.equal(tokens[2].index, 1);
 assert.equal(tokens[3].index, 2);
 assert.ok(tokens[6].value.includes('<script>'));
+
+const unverified = parseInline('Banks publish carbon reports [?]. HSBC reviews AI models [2].');
+assert.deepEqual(unverified.map((t) => t.type), ['text', 'unverified', 'text', 'citation', 'text']);
+assert.equal(unverified[3].index, 2);
 
 const blocks = parseAnswerBlocks('## Findings\\n\\nIntro text [1].\\n\\n- First bullet [2]\\n- Second bullet');
 assert.deepEqual(blocks.map((b) => b.type), ['heading', 'paragraph', 'list']);

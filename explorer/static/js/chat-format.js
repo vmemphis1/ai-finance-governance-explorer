@@ -4,9 +4,12 @@
  * same parser without ever injecting raw HTML strings.
  */
 
-const INLINE_PATTERN = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|\[\d+(?:\s*,\s*\d+)*\])/g;
+const INLINE_PATTERN = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|\[\d+(?:\s*,\s*\d+)*\]|\[\?\])/g;
 
-/** Parse inline emphasis, code spans, and `[n]` / `[1, 2]` citation tokens. */
+/** Marker the server puts after a cited statement that no retrieved passage supports. */
+export const UNVERIFIED_MARK = '[?]';
+
+/** Parse inline emphasis, code spans, `[n]` / `[1, 2]` citations, and `[?]` unverified markers. */
 export function parseInline(text) {
   const value = String(text ?? '');
   if (!value) return [];
@@ -24,6 +27,8 @@ export function parseInline(text) {
       tokens.push({ type: 'code', value: raw.slice(1, -1) });
     } else if ((raw.startsWith('*') && raw.endsWith('*')) || (raw.startsWith('_') && raw.endsWith('_'))) {
       tokens.push({ type: 'em', value: raw.slice(1, -1) });
+    } else if (raw === UNVERIFIED_MARK) {
+      tokens.push({ type: 'unverified' });
     } else if (raw.startsWith('[') && raw.endsWith(']')) {
       const indices = raw.slice(1, -1).split(',').map((n) => Number(n.trim())).filter(Number.isInteger);
       for (const index of indices) {

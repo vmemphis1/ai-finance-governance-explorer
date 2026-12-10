@@ -9,7 +9,8 @@ Two free ($0) synthesis modes are supported without external paid APIs:
   - `builtin`: local offline Graph-RAG + SPARQL synthesizer (always available).
   - `ollama` / `local`: optional local LLM running on loopback (e.g. Ollama or
     LM Studio), fed only the retrieved grounded evidence and post-checked so
-    every inline `[n]` citation maps to a real verified snippet.
+    every inline `[n]` citation points to a retrieved snippet that supports the
+    sentence it is attached to (see "Citation support check").
 """
 
 from __future__ import annotations
@@ -474,6 +475,9 @@ class _KnowledgeIndex:
         self.avg_doc_len: float = 1.0
         self.glossary: list[dict[str, str]] = []
         self.pack_by_id: dict[str, dict[str, Any]] = {q["id"]: q for q in load_pack()}
+        self.support_profiles: dict[str, _SupportProfile] = {}
+        self.support_weights: dict[str, float] = {}
+        self.unseen_term_weight: float = 1.0
         self._build()
 
     def _build(self) -> None:
@@ -481,6 +485,7 @@ class _KnowledgeIndex:
         self._build_actors()
         self._build_evidence()
         self._build_bm25()
+        self._build_support_profiles()
 
     def _load_glossary(self) -> None:
         path = self.service.root / "glossary" / "terms_v1.csv"
@@ -625,6 +630,11 @@ class _KnowledgeIndex:
                 term_text = views._one(self.service, claim, A("usesTerminology"))
                 comment = views._one(self.service, claim, RDFS.comment)
                 label = self.service.labels.get(c_iri, curie(c_iri))
+                framework_labels = sorted({
+                    self.service.labels.get(str(fw), curie(str(fw)))
+                    for fw in g.objects(claim, A("referencesFramework"))
+                    if isinstance(fw, URIRef) and (fw, RDF.type, A("RegulatoryFramework")) in g
+                })
 
                 if topic:
                     topics.add(topic)
@@ -650,11 +660,12 @@ class _KnowledgeIndex:
                     "definitionText": def_text,
                     "usesTerminology": term_text,
                     "comment": comment,
+                    "referencesFrameworks": framework_labels,
                 })
                 extra_text_parts.extend(
                     p for p in (
                         label, topic, status, stmt_text, def_text, term_text, comment,
-                        *type_labels, *alt_labels,
+                        *type_labels, *alt_labels, *framework_labels,
                     ) if p
                 )
 
@@ -718,6 +729,17 @@ class _KnowledgeIndex:
             tok: math.log(1.0 + (n - freq + 0.5) / (freq + 0.5))
             for tok, freq in df.items()
         }
+
+    def _build_support_profiles(self) -> None:
+        """Precompute what each passage can support, for checking local LLM citations."""
+        self.support_profiles = {rec.iri: _support_profile(rec) for rec in self.records}
+        n = len(self.support_profiles)
+        df: Counter[str] = Counter()
+        for profile in self.support_profiles.values():
+            df.update(profile.terms)
+        # Rare words carry the specific content of a claim, so they count for more.
+        self.support_weights = {term: math.log(1.0 + n / freq) for term, freq in df.items()}
+        self.unseen_term_weight = math.log(1.0 + max(n, 1))
 
     def bm25(self, query_tokens: list[str], rec: EvidenceRecord, k1: float = 1.4, b: float = 0.65) -> float:
         if not query_tokens:
@@ -1094,7 +1116,10 @@ def _retrieve_evidence(analysis: Analysis, index: _KnowledgeIndex, limit: int = 
                 or any("committee" in a["label"].lower() for a in rec.assertions)
             ):
                 struct_score += 10.0 * weight
-            elif spec.id == "cq07_framework_refs" and ("Framework references" in rec.topics):
+            elif spec.id == "cq07_framework_refs" and (
+                "Framework references" in rec.topics
+                or any(a.get("referencesFrameworks") for a in rec.assertions)
+            ):
                 struct_score += 10.0 * weight
             elif spec.id == "cq08_high_risk" and (
                 "HighRiskTier" in rec.assertion_classes
@@ -1355,24 +1380,14 @@ def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index
             ],
         )
 
-    # 4. Special handling for CQ7 (frameworks referenced in formal policies — documented corpus gap!).
+    # 4. CQ7: frameworks referenced by formal policies, stated from the live graph.
     if primary_intent and primary_intent.id == "cq07_framework_refs" and not analysis.actors:
-        lines = [
-            "No firm's **formal AI governance policy** in the collected corpus explicitly references an international AI governance framework. "
-            "For example, all ten pages of **HSBC's Principles for the Ethical Use of Data and AI (July 2024)** were searched for NIST, ISO/IEC, the EU AI Act, and OECD with no explicit reference found.",
-            "",
-            "However, two firms do reference external frameworks in **other public disclosures** (annual reports and a consultation submission — not formal published AI policies):",
-        ]
-        for idx_num, rec in enumerate(records, 1):
-            actor_name = rec.actors[0].label if rec.actors else "Source"
-            summary, status = _claim_summary(rec)
-            quote = _short_quote(rec.snippet.get("exactText"), 140)
-            note = f" *({status})*" if status else ""
-            lines.append(f"- **{actor_name}:** {summary} “{quote}” [{idx_num}]{note}")
-        return "\n".join(lines), [
-            "Which financial firms operating in Australia have published a formal AI governance policy?",
-            "How do banks and regulators define an AI system?",
-        ]
+        lines = _framework_reference_answer(primary_intent, records, index)
+        if lines is not None:
+            return "\n".join(lines), [
+                "Which financial firms operating in Australia have published a formal AI governance policy?",
+                "How do banks and regulators define an AI system?",
+            ]
 
     # 5. Pure glossary/concept definition question with no retrieved evidence.
     if not records and analysis.glossary_matches:
@@ -1449,6 +1464,133 @@ def _synthesize_builtin(analysis: Analysis, records: list[EvidenceRecord], index
 
     follow_ups = _suggest_followups(analysis, records, index)
     return "\n".join(lines), follow_ups
+
+
+def _count(n: int, singular: str, plural: str | None = None) -> str:
+    return f"{n} {singular if n == 1 else (plural or singular + 's')}"
+
+
+def _join_names(names: list[str]) -> str:
+    if len(names) <= 1:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+# Every formal AI governance policy held by a firm, with any framework it explicitly references.
+# Uses the same graph patterns as the CQ7 competency query, without requiring a reference.
+_POLICY_FRAMEWORK_SPARQL = """PREFIX : <https://w3id.org/ai-finance-governance#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?firm ?policy ?framework
+WHERE {
+  ?firm a :FinancialInstitution ;
+        :hasGovernancePolicy ?policy .
+  ?policy rdf:type/rdfs:subClassOf* :AIGovernancePolicy .
+  OPTIONAL {
+    ?policy :referencesFramework ?framework .
+    ?framework a :RegulatoryFramework .
+  }
+}
+"""
+
+
+def _formal_policy_links(index: _KnowledgeIndex) -> list[dict[str, Any]] | None:
+    """Return each firm's formal AI policies and the frameworks they reference, or None on error."""
+    res = index.service.run_local(_POLICY_FRAMEWORK_SPARQL)
+    if not res.ok:
+        return None
+    labels = index.service.labels
+    policies: dict[str, dict[str, Any]] = {}
+    for firm, policy, framework in res.rows:
+        if not firm or not policy:
+            continue
+        entry = policies.setdefault(policy["value"], {
+            "policy": policy["value"],
+            "policyLabel": labels.get(policy["value"], curie(policy["value"])),
+            "firmLabel": labels.get(firm["value"], curie(firm["value"])),
+            "frameworks": [],
+        })
+        if framework:
+            fw_label = labels.get(framework["value"], curie(framework["value"]))
+            if fw_label not in entry["frameworks"]:
+                entry["frameworks"].append(fw_label)
+    for entry in policies.values():
+        entry["frameworks"].sort()
+    return sorted(policies.values(), key=lambda p: (p["firmLabel"], p["policyLabel"]))
+
+
+def _framework_reference_answer(
+    intent: IntentSpec, records: list[EvidenceRecord], index: _KnowledgeIndex,
+) -> list[str] | None:
+    """Answer CQ7 from the graph as it stands, so corpus additions change the answer."""
+    policies = _formal_policy_links(index)
+    if policies is None:
+        return None
+    referencing = [p for p in policies if p["frameworks"]]
+    citation_no = {rec.iri: n for n, rec in enumerate(records, 1)}
+    policy_citations: dict[str, list[int]] = {}
+    for rec in records:
+        for assertion in rec.assertions:
+            if assertion["value"] in {p["policy"] for p in referencing}:
+                policy_citations.setdefault(assertion["value"], []).append(citation_no[rec.iri])
+    cited_for_policies = {n for nums in policy_citations.values() for n in nums}
+
+    lines: list[str] = []
+    if not policies:
+        lines.append(
+            "The knowledge graph records no formal AI governance policy for any firm, "
+            "so there are no policy-level framework references to report."
+        )
+    elif not referencing:
+        firms = sorted({p["firmLabel"] for p in policies})
+        lines.append(
+            "No firm's **formal AI governance policy** in the knowledge graph explicitly references "
+            "an international AI governance framework. This covers the "
+            f"**{_count(len(policies), 'formal policy', 'formal policies')}** recorded for "
+            f"**{_count(len(firms), 'firm')}** ({_join_names(firms)})."
+        )
+    else:
+        lines.append(
+            f"**{len(referencing)} of the {_count(len(policies), 'formal AI governance policy', 'formal AI governance policies')}** "
+            "in the knowledge graph explicitly "
+            f"{'references' if len(referencing) == 1 else 'reference'} an international AI governance framework:"
+        )
+        for p in referencing:
+            frameworks = _join_names([f"**{fw}**" for fw in p["frameworks"]])
+            cites = "".join(f" [{n}]" for n in sorted(set(policy_citations.get(p["policy"], []))))
+            lines.append(f"- **{p['firmLabel']}:** *{p['policyLabel']}* references {frameworks}.{cites}")
+        others = [p for p in policies if not p["frameworks"]]
+        if others:
+            lines.append("")
+            lines.append(
+                f"The other {_count(len(others), 'formal policy', 'formal policies')} "
+                f"({_join_names([p['policyLabel'] for p in others])}) "
+                f"{'does' if len(others) == 1 else 'do'} not reference a framework."
+            )
+
+    # Framework references found in other disclosures, such as annual reports or submissions.
+    other_records = [
+        rec for rec in records
+        if citation_no[rec.iri] not in cited_for_policies and rec.topics & set(intent.topics)
+    ]
+    if other_records:
+        names = list(dict.fromkeys(rec.actors[0].label for rec in other_records if rec.actors))
+        kinds = {rec.actors[0].kind for rec in other_records if rec.actors}
+        noun = _count(len(names), "firm") if kinds == {"firm"} else _count(len(names), "source")
+        lines.append("")
+        lines.append(
+            f"{'However, ' if not referencing else ''}**{noun}** ({_join_names(names)})"
+            f"{' also' if referencing else ''} {'references' if len(names) == 1 else 'reference'} "
+            "external frameworks in other public disclosures that are not formal AI policies:"
+        )
+        for rec in other_records:
+            actor_name = rec.actors[0].label if rec.actors else "Source"
+            summary, status = _claim_summary(rec)
+            quote = _short_quote(rec.snippet.get("exactText"), 140)
+            note = f" *({status})*" if status else ""
+            lines.append(f"- **{actor_name}:** {summary} “{quote}” [{citation_no[rec.iri]}]{note}")
+    return lines
 
 
 def _intent_lead(intent: IntentSpec, analysis: Analysis, records: list[EvidenceRecord]) -> str:
@@ -1672,7 +1814,9 @@ def _build_llm_messages(
         doc = sn.get("document") or {}
         actors_str = ", ".join(f"{a.label} ({a.jurisdiction or a.kind})" for a in rec.actors) or "Unknown"
         assertions_str = "; ".join(
-            f"{a['label']}" + (f" [status: {a['statementStatus']}]" if a.get("statementStatus") else "")
+            f"{a['label']}"
+            + (f" [status: {a['statementStatus']}]" if a.get("statementStatus") else "")
+            + (f" [references: {', '.join(a['referencesFrameworks'])}]" if a.get("referencesFrameworks") else "")
             for a in rec.assertions
         )
         caveats_str = " | ".join(rec.comments) if rec.comments else ""
@@ -1769,21 +1913,456 @@ def _call_local_openai(base_url: str, model: str, messages: list[dict[str, str]]
     return content
 
 
-def _verify_llm_citations(answer_text: str, max_index: int) -> tuple[str, set[int]]:
-    """Strip any out-of-range hallucinated citation indices and report verified indices."""
-    cited: set[int] = set()
+# ---------------------------------------------------------------------------
+# Citation support check for local LLM answers
+# ---------------------------------------------------------------------------
+#
+# A citation number being in range only proves the passage exists. Each `[n]` is
+# also checked against the sentence it is attached to:
+#   1. Actors: if the sentence names a firm or framework, the passage must belong
+#      to it or mention it.
+#   2. Specifics: every number in the sentence (years, days, articles, pages) must
+#      appear in the passage or its document details.
+#   3. Wording: enough of the sentence's distinctive words must appear in the
+#      passage, its graph assertions or caveats. Rare words count for more.
+# A citation that fails is moved to a retrieved passage that does support the
+# sentence, or removed. A cited sentence left with no support is marked `[?]`.
 
-    def _clean(match: re.Match[str]) -> str:
-        raw_nums = [int(n) for n in re.findall(r"\d+", match.group(1))]
-        valid = [n for n in raw_nums if 1 <= n <= max_index]
-        if not valid:
-            return ""
-        cited.update(valid)
-        return "[" + ", ".join(str(n) for n in valid) + "]"
+UNVERIFIED_MARK = "[?]"
+_SUPPORT_THRESHOLD = 0.5        # share of a sentence's weighted wording a single cited passage must back
+_SUPPORT_THRESHOLD_SHARED = 0.3  # each passage in a group like [1, 2] only needs to back part of it
 
-    cleaned = re.sub(r"\[(\d+(?:\s*,\s*\d+)*)\]", _clean, answer_text)
-    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
-    return cleaned, cited
+# Words that frame or hedge a claim ("HSBC states that…", "though possibly…") rather than
+# carry its content. They are left out of the wording comparison.
+_CLAIM_FRAMING_WORDS = frozenset({
+    "according", "additionally", "address", "addresses", "also", "although", "among", "annual",
+    "appear", "appears", "around", "because", "both", "certain", "cite", "cited", "citation",
+    "clearly", "collected", "corpus", "cover", "covers", "currently", "describe", "described",
+    "describes", "discuss", "discusses", "document", "documents", "emphasise", "emphasises",
+    "emphasize", "emphasizes", "especially", "even", "evidence", "example", "explain", "explains",
+    "explicitly", "furthermore", "generally", "give", "gives", "graph", "hence", "highlight",
+    "highlights", "however", "include", "included", "includes", "including", "indicate",
+    "indicates", "instead", "keep", "keeps", "knowledge", "like", "likely", "made", "make",
+    "makes", "many", "may", "mention", "mentioned", "mentions", "might", "must", "need", "needs",
+    "notably", "note", "noted", "notes", "often", "outline", "outlines", "overall", "page",
+    "pages", "particular", "particularly", "passage", "passages", "pdf", "html", "per", "possible", "possibly",
+    "rather", "regarding", "report", "reported", "reports", "run", "runs", "said", "section",
+    "seem", "seems", "set", "sets", "several", "shall", "since", "source", "sources",
+    "specifically", "state", "stated", "statement", "states", "still", "take", "takes", "therefore",
+    "though", "thus", "toward", "towards", "typically", "upon", "uses", "usually", "various", "via",
+    "well", "whereas", "whether", "yet",
+})
+_ABBREVIATIONS = frozenset({
+    "approx", "art", "cf", "co", "corp", "dr", "e.g", "etc", "fig", "i.e", "inc", "ltd", "mr",
+    "ms", "no", "p", "para", "plc", "pp", "sec", "st", "u.k", "u.s", "vs",
+})
+_CITATION_RUN = re.compile(r"\[\d+(?:\s*,\s*\d+)*\](?:[ \t]*,?[ \t]*\[\d+(?:\s*,\s*\d+)*\])*")
+_SENTENCE_END = re.compile(r"[.!?][\"”’')]*(?=\s|$)")
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _normalise(text: str) -> str:
+    return (
+        (text or "").lower()
+        .replace("‘", "'").replace("’", "'")
+        .replace("“", '"').replace("”", '"')
+        .replace("–", "-").replace("—", "-")
+    )
+
+
+def _canonical_stem(word: str) -> str:
+    """Stem until stable so "exceptions", "exception" and "excepted" share one form."""
+    for _ in range(3):
+        stemmed = _stem(word)
+        if stemmed == word:
+            break
+        word = stemmed
+    return word
+
+
+_FRAMING_STEMS = frozenset(_canonical_stem(w) for w in _CLAIM_FRAMING_WORDS)
+
+
+def _content_terms(text: str) -> frozenset[str]:
+    terms: set[str] = set()
+    for word in re.findall(r"[a-z0-9]+", _normalise(text)):
+        if len(word) < 2 or word.isdigit() or word in _STOPWORDS or word in _CLAIM_FRAMING_WORDS:
+            continue
+        stem = _canonical_stem(word)
+        if stem not in _FRAMING_STEMS:
+            terms.add(stem)
+    return frozenset(terms)
+
+
+@dataclass(frozen=True)
+class _SupportProfile:
+    """What one evidence passage can back: its wording, actors and specifics."""
+    actor_iris: frozenset[str]
+    terms: frozenset[str]
+    quote_terms: frozenset[str]  # words of the verbatim passage alone
+    haystack: str  # normalised passage text plus document details, for numbers
+    quote: str     # normalised verbatim passage, for organisations it mentions
+
+
+def _support_profile(rec: EvidenceRecord) -> _SupportProfile:
+    """Mirror the evidence block the local LLM receives for this passage."""
+    sn = rec.snippet
+    doc = sn.get("document") or {}
+    parts: list[str] = [
+        sn.get("exactText") or "",
+        sn.get("sectionReference") or "",
+        doc.get("label") or "",
+        doc.get("documentType") or "",
+        *rec.statuses,
+        *rec.comments,
+        *(f"{a.label} {a.jurisdiction or ''}" for a in rec.actors),
+    ]
+    for a in rec.assertions:
+        parts.extend(
+            p for p in (
+                a.get("label"), a.get("statementText"), a.get("definitionText"),
+                a.get("usesTerminology"), a.get("comment"), a.get("statementTopic"),
+                *(a.get("typeLabels") or []), *(a.get("referencesFrameworks") or []),
+            ) if p
+        )
+    text = " ".join(parts)
+    location = " ".join(str(v) for v in (
+        doc.get("documentDate"), sn.get("pageReference"), sn.get("pdfPage"),
+    ) if v)
+    return _SupportProfile(
+        actor_iris=frozenset(a.iri for a in rec.actors),
+        terms=_content_terms(f"{text} {location}"),
+        quote_terms=_content_terms(sn.get("exactText") or ""),
+        haystack=_normalise(f"{text} {location}"),
+        quote=_normalise(sn.get("exactText") or ""),
+    )
+
+
+@dataclass(frozen=True)
+class _Claim:
+    actor_iris: frozenset[str]
+    terms: frozenset[str]
+    numbers: tuple[str, ...]
+
+    @property
+    def checkable(self) -> bool:
+        return bool(self.actor_iris or self.terms or self.numbers)
+
+
+def _plain_claim(text: str) -> str:
+    cleaned = _CITATION_RUN.sub(" ", text or "")
+    cleaned = re.sub(r"^\s*(?:[-*•]|\d+\.)\s+", "", cleaned)
+    cleaned = re.sub(r"[*_`]+", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _claim_from_text(text: str, index: _KnowledgeIndex) -> _Claim:
+    """Split a sentence into the actors it names, its content words and its numbers."""
+    plain = _plain_claim(text)
+    actors = _detect_actors(plain, index)
+    remainder = _normalise(plain)
+    # Names are checked separately, so their words and numbers ("NIST AI RMF 1.0") are set aside.
+    names = {alias for actor in actors for alias in actor.aliases}
+    names |= {g for g in _ACTOR_GROUP_ALIASES if _contains_phrase(remainder, g)}
+    for name in sorted(names, key=len, reverse=True):
+        if len(name) > 1:  # keep "RG 271.54" whole rather than leaving ".54" behind
+            remainder = re.sub(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9]|\.\d)", " ", remainder)
+    return _Claim(
+        actor_iris=frozenset(a.iri for a in actors),
+        terms=_content_terms(remainder),
+        numbers=tuple(dict.fromkeys(_NUMBER.findall(remainder))),
+    )
+
+
+def _names_actor(claim: _Claim, profile: _SupportProfile, index: _KnowledgeIndex) -> bool:
+    """A passage fits the actors a sentence names if it belongs to one of them or quotes one."""
+    if not claim.actor_iris or claim.actor_iris & profile.actor_iris:
+        return True
+    for iri in claim.actor_iris:
+        actor = index.actors.get(iri)
+        if actor and any(len(alias) > 2 and _contains_phrase(profile.quote, alias) for alias in actor.aliases):
+            return True
+    return False
+
+
+def _term_found(term: str, passage_terms: frozenset[str]) -> bool:
+    """Exact stem match, or a shared word root such as "contest" and "contestability"."""
+    if term in passage_terms:
+        return True
+    if len(term) < 5:
+        return False
+    for other in passage_terms:
+        if len(other) < 5:
+            continue
+        shorter, longer = (term, other) if len(term) <= len(other) else (other, term)
+        if longer.startswith(shorter) or (len(shorter) >= 7 and longer[:7] == shorter[:7]):
+            return True
+    return False
+
+
+def _has_numbers(claim: _Claim, profiles: list[_SupportProfile]) -> bool:
+    for number in claim.numbers:
+        pattern = r"(?<![\d.])" + re.escape(number) + r"(?!\d|\.\d)"
+        if not any(re.search(pattern, p.haystack) for p in profiles):
+            return False
+    return True
+
+
+def _wording_support(
+    claim: _Claim, profile: _SupportProfile, index: _KnowledgeIndex, *, quote_only: bool = False,
+) -> tuple[float, int]:
+    """Return the weighted share of the claim's words found in the passage, and the raw count."""
+    if not claim.terms:
+        return 1.0, 0
+    passage_terms = profile.quote_terms if quote_only else profile.terms
+    weight = lambda term: index.support_weights.get(term, index.unseen_term_weight)
+    total = sum(weight(t) for t in claim.terms)
+    found = [t for t in claim.terms if _term_found(t, passage_terms)]
+    return sum(weight(t) for t in found) / total, len(found)
+
+
+def _supports(claim: _Claim, profile: _SupportProfile, index: _KnowledgeIndex, threshold: float) -> tuple[bool, float]:
+    if not _names_actor(claim, profile, index):
+        return False, 0.0
+    share, found = _wording_support(claim, profile, index)
+    return share >= threshold and found >= min(2, len(claim.terms)), share
+
+
+def _best_support(
+    claim: _Claim, profiles: dict[int, _SupportProfile], index: _KnowledgeIndex,
+) -> int | None:
+    """Find the single retrieved passage that best supports a claim on its own.
+
+    A passage that belongs to an organisation the claim names beats one that only quotes it.
+    Ties go to the passage whose verbatim wording matches the claim best.
+    """
+    best: tuple[bool, float, float, int] | None = None
+    for num, profile in profiles.items():
+        ok, share = _supports(claim, profile, index, _SUPPORT_THRESHOLD)
+        if not ok or not _has_numbers(claim, [profile]):
+            continue
+        quote_share = _wording_support(claim, profile, index, quote_only=True)[0]
+        rank = (bool(claim.actor_iris & profile.actor_iris), round(share, 2), quote_share, -num)
+        if best is None or rank > best:
+            best = rank
+    return -best[3] if best else None
+
+
+@dataclass
+class CitationCheck:
+    """Outcome of checking a local LLM answer's citations against their sentences."""
+    checked: int = 0
+    supported: int = 0
+    moved: int = 0
+    removed: int = 0      # every citation number dropped, for any reason
+    trimmed: int = 0      # dropped from a statement that still has support (or nothing to check)
+    unverified: int = 0   # statements left with no supporting passage, marked [?]
+    uncited_answer: bool = False
+    sources_added: int = 0
+
+    def notice(self) -> str | None:
+        if self.uncited_answer:
+            if self.sources_added:
+                return (
+                    "The local model did not cite any passages. The sources listed at the end are the "
+                    "retrieved passages that support its statements."
+                )
+            return (
+                "The local model did not cite any passages, and none of its statements could be "
+                "matched to a retrieved passage."
+            )
+        one = lambda n, singular, plural: singular if n == 1 else plural
+        parts: list[str] = []
+        if self.moved:
+            parts.append(
+                f"{_count(self.moved, 'citation')} pointed to a passage that does not support "
+                f"{one(self.moved, 'its', 'their')} statement, so "
+                f"{one(self.moved, 'it now points', 'they now point')} to one that does."
+            )
+        if self.trimmed:
+            parts.append(
+                f"{_count(self.trimmed, 'citation')} {one(self.trimmed, 'was', 'were')} removed because "
+                f"{one(self.trimmed, 'its passage does', 'their passages do')} not support the statement."
+            )
+        if self.unverified:
+            parts.append(
+                f"{_count(self.unverified, 'statement')} {one(self.unverified, 'is', 'are')} marked as "
+                f"unverified because no retrieved passage supports {one(self.unverified, 'it', 'them')}."
+            )
+        return " ".join(parts) or None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "checked": self.checked,
+            "supported": self.supported,
+            "moved": self.moved,
+            "removed": self.removed,
+            "unverified": self.unverified,
+            "sourcesAdded": self.sources_added,
+            "notice": self.notice(),
+        }
+
+
+def _is_abbreviation(line: str, dot: int) -> bool:
+    word = re.search(r"([A-Za-z][A-Za-z.]*)$", line[:dot])
+    if not word:
+        return False
+    w = word.group(1)
+    return w.lower().rstrip(".") in _ABBREVIATIONS or (len(w) == 1 and w.isupper())
+
+
+def _sentence_spans(line: str) -> list[tuple[int, int]]:
+    """Split a line into sentences, keeping a citation that follows a full stop with its sentence."""
+    spans: list[tuple[int, int]] = []
+    start = pos = 0
+    n = len(line)
+    while (m := _SENTENCE_END.search(line, pos)) is not None:
+        end = m.end()
+        while True:  # absorb "[1]" in "…allowed. [1] Next…"
+            gap = end
+            while gap < n and line[gap] in " \t":
+                gap += 1
+            run = _CITATION_RUN.match(line, gap)
+            if not run:
+                break
+            end = run.end()
+        nxt = end
+        while nxt < n and line[nxt].isspace():
+            nxt += 1
+        # A bracketed source note after a full stop, "… risk. (NAB 2024 Annual Report) [5]",
+        # still belongs to the sentence before it.
+        starts_new = nxt >= n or line[nxt].isupper() or line[nxt].isdigit() or line[nxt] in "\"“'*_"
+        if starts_new and not _is_abbreviation(line, m.start()):
+            spans.append((start, end))
+            start = pos = nxt
+            if nxt >= n:
+                break
+        else:
+            pos = m.end()
+    if start < n and line[start:].strip():
+        spans.append((start, n))
+    return spans
+
+
+def _check_group(
+    numbers: list[int],
+    claim: _Claim,
+    profiles: dict[int, _SupportProfile],
+    index: _KnowledgeIndex,
+    report: CitationCheck,
+) -> str:
+    """Return the replacement text for one citation group such as "[1, 2]"."""
+    nums = list(dict.fromkeys(numbers))
+    report.checked += len(nums)
+    in_range = [n for n in nums if n in profiles]
+    if not claim.checkable:
+        # Nothing to contradict (for example "See [2]."), so only range is checked.
+        report.supported += len(in_range)
+        report.removed += len(nums) - len(in_range)
+        report.trimmed += len(nums) - len(in_range)
+        return "[" + ", ".join(map(str, in_range)) + "]" if in_range else ""
+
+    threshold = _SUPPORT_THRESHOLD if len(in_range) <= 1 else _SUPPORT_THRESHOLD_SHARED
+    kept = [n for n in in_range if _supports(claim, profiles[n], index, threshold)[0]]
+    if kept and not _has_numbers(claim, [profiles[n] for n in kept]):
+        kept = []
+    if kept:
+        report.supported += len(kept)
+        report.removed += len(nums) - len(kept)
+        report.trimmed += len(nums) - len(kept)
+        return "[" + ", ".join(map(str, kept)) + "]"
+
+    replacement = _best_support(claim, profiles, index)
+    if replacement is not None:
+        report.moved += 1
+        report.removed += len(nums) - 1
+        report.trimmed += len(nums) - 1
+        return f"[{replacement}]"
+    report.removed += len(nums)
+    report.unverified += 1
+    return UNVERIFIED_MARK
+
+
+def _check_line(
+    line: str,
+    profiles: dict[int, _SupportProfile],
+    index: _KnowledgeIndex,
+    report: CitationCheck,
+) -> str:
+    runs = list(_CITATION_RUN.finditer(line))
+    if not runs:
+        return line
+    replacements: dict[int, str] = {}
+    for start, end in _sentence_spans(line):
+        sentence_runs = [r for r in runs if start <= r.start() < end]
+        if not sentence_runs:
+            continue
+        whole = _claim_from_text(line[start:end], index)
+        for i, run in enumerate(sentence_runs):
+            if len(sentence_runs) == 1:
+                claim = whole
+            else:
+                # With several citations in one sentence, each covers the words just before it.
+                seg_start = sentence_runs[i - 1].end() if i else start
+                segment = line[seg_start:run.start()]
+                if i == len(sentence_runs) - 1:
+                    segment += " " + line[run.end():end]
+                claim = _claim_from_text(segment, index)
+                if not (claim.terms or claim.actor_iris):
+                    claim = whole
+            numbers = [int(n) for n in re.findall(r"\d+", run.group(0))]
+            replacements[run.start()] = _check_group(numbers, claim, profiles, index, report)
+    for run in runs:
+        if run.start() not in replacements:  # never let a citation skip the check
+            numbers = [int(n) for n in re.findall(r"\d+", run.group(0))]
+            claim = _claim_from_text(line, index)
+            replacements[run.start()] = _check_group(numbers, claim, profiles, index, report)
+
+    out: list[str] = []
+    cursor = 0
+    for run in runs:
+        new = replacements.get(run.start(), run.group(0))
+        before = line[cursor:run.start()]
+        after = line[run.end():run.end() + 1]
+        if not new:
+            if after.isalnum():
+                new = " "
+            else:
+                before = before.rstrip(" \t")
+        out.extend((before, new))
+        cursor = run.end()
+    out.append(line[cursor:])
+    return "".join(out)
+
+
+def _check_citations(
+    answer_text: str,
+    profiles: dict[int, _SupportProfile],
+    index: _KnowledgeIndex,
+) -> tuple[str, set[int], CitationCheck]:
+    """Keep only citations whose passage supports their sentence; report what changed."""
+    report = CitationCheck()
+    lines = [_check_line(line, profiles, index, report) for line in answer_text.split("\n")]
+    text = re.sub(r"[ \t]{2,}", " ", "\n".join(lines)).strip()
+
+    if not report.checked and profiles:
+        # The model cited nothing: list only passages that support at least one of its statements.
+        report.uncited_answer = True
+        found: list[int] = []
+        for line in text.split("\n"):
+            for start, end in _sentence_spans(line):
+                claim = _claim_from_text(line[start:end], index)
+                if len(claim.terms) < 2:
+                    continue
+                best = _best_support(claim, profiles, index)
+                if best is not None and best not in found:
+                    found.append(best)
+        if found:
+            report.sources_added = len(found)
+            text = f"{text}\n\nSources: " + " ".join(f"[{n}]" for n in found)
+
+    cited = {int(n) for run in _CITATION_RUN.finditer(text) for n in re.findall(r"\d+", run.group(0))}
+    return text, cited, report
 
 
 # ---------------------------------------------------------------------------
@@ -1902,7 +2481,9 @@ def prepare_retrieval(service: GraphService, payload: dict[str, Any]) -> dict[st
         "model": model,
         "url": resolved_url,
         "analysis": analysis,
+        "index": index,
         "records": records,
+        "support_profiles": {i: index.support_profiles[rec.iri] for i, rec in enumerate(records, 1)},
         "citations": citations,
         "builtin_answer": builtin_answer,
         "follow_ups": follow_ups,
@@ -1935,6 +2516,7 @@ def complete_response(prepared: dict[str, Any], started_at: float) -> dict[str, 
     citations = prepared["citations"]
     answer = prepared["builtin_answer"]
     fallback_notice: str | None = None
+    citation_check: dict[str, Any] | None = None
     used_engine = "builtin"
     used_label = "Built-in Graph QA"
     used_model: str | None = None
@@ -1957,15 +2539,13 @@ def complete_response(prepared: dict[str, Any], started_at: float) -> dict[str, 
                 if engine == "ollama"
                 else _call_local_openai(url, chosen_model, prepared["llm_messages"])
             )
-            verified_text, cited_nums = _verify_llm_citations(raw, len(citations))
-            if citations and not cited_nums:
-                # Guarantee clickable page citations even if a small local model omitted brackets.
-                refs = " ".join(f"[{c['index']}]" for c in citations[:4])
-                verified_text = f"{verified_text}\n\nSources: {refs}"
-                cited_nums = {c["index"] for c in citations[:4]}
+            verified_text, cited_nums, check = _check_citations(
+                raw, prepared["support_profiles"], prepared["index"],
+            )
             for c in citations:
                 c["cited"] = c["index"] in cited_nums
             answer = verified_text
+            citation_check = check.as_dict()
             used_engine = engine
             used_label = "Ollama (Local LLM)" if engine == "ollama" else "Local LLM"
             used_model = chosen_model
@@ -1993,6 +2573,7 @@ def complete_response(prepared: dict[str, Any], started_at: float) -> dict[str, 
             "cost": used_cost,
             "fallbackNotice": fallback_notice,
         },
+        "citationCheck": citation_check,
         "trace": trace,
         "followUps": prepared["follow_ups"],
     }
