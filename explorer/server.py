@@ -28,7 +28,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app import corpus, views
+from app import chat, corpus, views
 from app.graph_service import GraphService
 from app.questions import load_pack, orsd_coverage_problems
 
@@ -224,6 +224,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/doc":
                 self._send_document()
                 return
+            if path == "/api/chat/status":
+                params = self._query_params()
+                ollama_probe = chat.probe_ollama(params.get("ollamaUrl"))
+                with service._lock:
+                    service.ensure_fresh()
+                    payload = chat.chat_status(service, params.get("ollamaUrl"), ollama_probe=ollama_probe)
+                self._send_json(payload)
+                return
             if path.startswith("/api/"):
                 with service._lock:
                     service.ensure_fresh()
@@ -246,6 +254,16 @@ class Handler(BaseHTTPRequestHandler):
         """Dispatch a POST request to the appropriate handler."""
         path = urllib.parse.urlparse(self.path).path
         try:
+            if path == "/api/chat":
+                payload = self._body(256 * 1024)
+                started = time.perf_counter()
+                with service._lock:
+                    service.ensure_fresh()
+                    prepared = chat.prepare_retrieval(service, payload)
+                # Run any optional local LLM call outside the graph lock so document streaming never stalls.
+                result = chat.complete_response(prepared, started)
+                self._send_json(result)
+                return
             if path in ('/api/corpus/documents', '/api/corpus/snippets'):
                 payload = self._body(corpus.MAX_BODY_BYTES)
                 if path == '/api/corpus/documents':

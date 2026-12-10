@@ -3,6 +3,7 @@ import { api } from './api.js';
 import { closeInspector } from './inspector.js';
 
 import * as ask from './views/ask.js';
+import * as chat from './views/chat.js';
 import * as builder from './views/builder.js';
 import * as graph from './views/graph.js';
 import * as schema from './views/schema.js';
@@ -10,6 +11,7 @@ import * as documents from './views/documents.js';
 
 const ROUTES = [
   { id: 'ask', label: 'Explore', view: ask },
+  { id: 'chat', label: 'Chat', view: chat },
   { id: 'build', label: 'Build', view: builder },
   { id: 'graph', label: 'Graph', view: graph },
   { id: 'schema', label: 'Schema', view: schema },
