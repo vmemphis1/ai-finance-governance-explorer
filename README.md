@@ -5,6 +5,7 @@ Overall, this is a great thesis focusing on a challenging and interesting proble
 
 
 **The Thesis Report is marked by both your thesis supervisor and examiner.**
+
 Mark components: 86 (Supervisor), 84 (Examiner)
 
 The notes below are for both of these breakdowns.
