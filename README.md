@@ -1,5 +1,61 @@
 # AI Finance Governance Explorer
 
+## Thesis Feedback
+Overall, this is a great thesis focusing on a challenging and interesting problem that sits at an interesting intersection between technology and regulation (and indeed, rounds off the student's program of study and expertise very well). The project develops a knowledge graph that allows AI compliance to be mapped across different companies from different countries within the financial sector, applying well known methodological approaches to this development. Perhaps the main contribution of this thesis is the demonstration via an explicit prototype that this sort of work is indeed feasible, and can be applied to several use-cases/actors (as showcased via three personas with different requirements). A big positive about this work is the up front nature of the limitations of the work, and the discussion that synthesizes possible future directions and/or changes that would be made in a second iteration of the project. This is something that honours theses usually fall short on, but has been handled exceptionally well here (especially in Chapter 8). In terms of presentation, it is written quite succinctly and that meant that, as a non expert, I did find some aspects a little tricky to follow. However, I did really enjoy the writing and found it to be at a very high level. It would have been nice to see a little more rigour in terms of the experimental analysis/results, but I can understand why this smaller-scale and more qualitative approach was taken (as the landscape is extremely large and there are infinitely many queries possible). Overall, a really nicely executed project, well done Vahid!
+
+
+*The Thesis Report is marked by both your thesis supervisor and examiner.*
+
+Mark components: 86 (Supervisor), 84 (Examiner)
+
+The notes below are for both of these breakdowns.
+
+
+ *Supervisor - The following includes the mark breakdown for the assessment item:*
+
+ Writing and Presentation: 9
+
+ Excellent logical structure, physical layout and appropriate attention to detail. The work is presented in an accurate, concise and coherent fashion. Scientific and technical style. No spelling mistakes or grammar errors. Appropriate referencing to a correctly formatted bibliography. Appropriately acknowledges the work of others.
+
+ Thesis definition and scope: 8
+
+ Very good definition of thesis topic, problem and/or hypothesis (including statement of purpose and relevance) and scope (including context, boundaries and assumptions). The abstract accurately captures the thesis topic, methods and outcomes.
+
+ Background: 18
+
+ Extensive, relevant and logically organised review,analysis, discussion of background material, both specific research and general theory, helps the reader understand the rest of the document, and demonstrates clear mastery of the material in the topic area andability to synthesize and abstract knowledge.
+
+ Approach and execution: 39
+
+ A clearly set out plan with goals and methods systematically follows from the background research. The approach highlights your creativity and innovation and includes an evaluation of alternative approaches. The execution indicates a substantial work effort, and shows the application of knowledge gained from background research. The project results are complete and comprehensively presented and analysed. 
+
+ Conclusion: 12
+
+ The analysis of the work conducted shows comprehension and some insight into the significance of the results. The thesis has a critical review of your performance against the stated plan. The thesis concludes with a clear summary of the outcomes – in context of specified thesis definitions and literature – and brings recommendations for continuation and improvement of the work.
+
+
+*Examiner - The following includes the mark breakdown for the assessment item:*
+
+ Writing and Presentation: 8
+
+ Very good logical structure, physical layout and attention to detail. The work is presented in an accurate and coherent fashion. Scientific and technical style. No spelling mistakes or grammar errors. Appropriate referencing to a correctly formatted bibliography. Appropriately acknowledges the work of others.
+
+ Thesis definition and scope: 8
+
+ Very good definition of thesis topic, problem and/or hypothesis (including statement of purpose and relevance) and scope (including context, boundaries and assumptions). The abstract accurately captures the thesis topic, methods and outcomes.
+
+ Background: 17
+
+ Relevant and logically organised review, analysis, discussion of background material, both specific research and general theory, helps the reader understand the rest of the document, and demonstrates mastery of the material in the topic area and ability to synthesize and abstract knowledge.
+
+ Approach and execution: 39
+
+ A clearly set out plan with goals and methods systematically follows from the background research. The approach highlights your creativity and innovation and includes an evaluation of alternative approaches. The execution indicates a substantial work effort, and shows the application of knowledge gained from background research. The project results are complete and comprehensively presented and analysed. 
+
+ Conclusion: 12
+
+ The analysis of the work conducted shows comprehension and some insight into the significance of the results. The thesis has a critical review of your performance against the stated plan. The thesis concludes with a clear summary of the outcomes – in context of specified thesis definitions and literature – and brings recommendations for continuation and improvement of the work.
+
 ## Purpose
 
 Banks and regulators can use different terms for similar practices, or use the same term with different meanings. That makes it hard to compare disclosures across institutions and jurisdictions. The project's **ontology** defines a shared vocabulary for institutions, frameworks and governance practices. Its **knowledge graph** applies that vocabulary to the collected documents and preserves the original wording, page or section reference, and links back to the source.
