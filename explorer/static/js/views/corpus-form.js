@@ -106,6 +106,8 @@ export function corpusForm(options, { document, onCancel, onSaved }) {
   const documentType = input({ required: !document, maxlength: 1000, placeholder: 'Annual report, policy, guidance…' });
   const documentDate = input({ required: !document, maxlength: 1000, placeholder: '2026, 9 October 2026, or Not stated' });
   const documentURL = input({ type: 'url', maxlength: 5000, placeholder: 'https://…' });
+  const supersedes = (items) => select([['', 'None'], ...items.map((r) => [r.value, display(r)])]);
+  const priorDocument = supersedes(options.documents || []);
   const snippetList = el('div', { class: 'corpus-snippets' });
   const topicsId = 'corpus-topics';
   const topics = el('datalist', { id: topicsId }, options.topics.map((text) => el('option', { value: text })));
@@ -116,6 +118,7 @@ export function corpusForm(options, { document, onCancel, onSaved }) {
     const page = input({ required: true, maxlength: 1000, placeholder: 'PDF page 3 or Not paginated' });
     if (document?.format === 'html' || /\.html?$/i.test(file.files[0]?.name || '')) page.value = 'Not paginated';
     const section = input({ maxlength: 1000 });
+    const priorExcerpt = supersedes(options.excerpts || []);
     const confidence = select([
       ['Review pending; user-supplied evidence', 'Review pending'],
       ['high - user assessed', 'High (user assessed)'],
@@ -206,7 +209,7 @@ export function corpusForm(options, { document, onCancel, onSaved }) {
         } }, '×')),
       field('Exact quote', quote, 'Paste the source wording, including any qualifications.'),
       el('div', { class: 'corpus-grid' }, field('Page reference', page), field('Section (optional)', section),
-        field('Confidence', confidence)), field('How this snippet connects to the graph', mode), existingArea, newArea);
+        field('Confidence', confidence), field('Supersedes excerpt (optional)', priorExcerpt)), field('How this snippet connects to the graph', mode), existingArea, newArea);
 
     /** Decode a selected relationship and its target. */
     const decodeLink = (value, target) => {
@@ -214,7 +217,7 @@ export function corpusForm(options, { document, onCancel, onSaved }) {
       return { direction, property, target };
     };
     const entry = { page, refreshLinks: () => refreshPrimary(), read: () => ({
-      exactText: quote.value, pageReference: page.value, sectionReference: section.value, confidenceLevel: confidence.value,
+      replaces: priorExcerpt.value, exactText: quote.value, pageReference: page.value, sectionReference: section.value, confidenceLevel: confidence.value,
       target: mode.value === 'existing' ? { iri: existing.value } : {
         classIri: recordClass.value, label: name.value,
         details: Object.fromEntries(detailControls.filter(({ control }) => control.value.trim())
@@ -235,7 +238,8 @@ export function corpusForm(options, { document, onCancel, onSaved }) {
       : el('div', { class: 'corpus-grid' }, field('Document title', title),
         field('Archived file', file, 'PDF or HTML, up to 25 MB.'), field('Document category', documentClass),
         field('Document type', documentType), field('Date as printed in the source', documentDate),
-        field('Original source URL (optional)', documentURL)),
+        field('Original source URL (optional)', documentURL),
+        field('Supersedes document (optional)', priorDocument, 'Only for explicit replacements. Keeps the old source and adds a graph link.')),
     field('Related organisation or framework', ownerSelect), newOwner,
     el('p', { class: 'builder-help' }, 'The document is linked as a source for this organisation or framework. New records also connect through the relationship you select.'),
     topics, snippetList,
@@ -261,7 +265,7 @@ export function corpusForm(options, { document, onCancel, onSaved }) {
         if (!selected || !/\.(pdf|html|htm)$/i.test(selected.name)) throw new Error('Select a PDF or HTML document.');
         if (selected.size > options.maxFileBytes) throw new Error('Documents may be at most 25 MB.');
         saved = await api.addDocument({ ...payload, title: title.value, documentClass: documentClass.value,
-          documentType: documentType.value, documentDate: documentDate.value, documentURL: documentURL.value,
+          replaces: priorDocument.value, documentType: documentType.value, documentDate: documentDate.value, documentURL: documentURL.value,
           file: { name: selected.name, content: await readFile(selected) } });
       }
     } catch (reason) {

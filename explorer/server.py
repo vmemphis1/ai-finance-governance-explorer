@@ -28,7 +28,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app import chat, corpus, views
+from app import chat, corpus, review, views
 from app.graph_service import GraphService
 from app.questions import load_pack, orsd_coverage_problems
 
@@ -158,8 +158,13 @@ class Handler(BaseHTTPRequestHandler):
         if not relative:
             self._error("Missing path")
             return
-        target = (service.root / relative).resolve()
-        if not target.is_relative_to(service.root / "corpus"):
+        if "snapshot" in params:
+            target = review.archived_path(service.root, relative)
+        else:
+            target = (service.root / relative).resolve()
+            if not target.is_relative_to(service.root / "corpus"):
+                target = None
+        if target is None:
             self._error("Path is outside the corpus", HTTPStatus.FORBIDDEN)
             return
         if not target.is_file():
@@ -254,6 +259,9 @@ class Handler(BaseHTTPRequestHandler):
         """Dispatch a POST request to the appropriate handler."""
         path = urllib.parse.urlparse(self.path).path
         try:
+            if path == "/api/review":
+                self._send_json(review.update(service, self._body(32768)))
+                return
             if path == "/api/chat":
                 payload = self._body(256 * 1024)
                 started = time.perf_counter()
@@ -313,6 +321,8 @@ class Handler(BaseHTTPRequestHandler):
     def _api_get(self, path: str) -> tuple[int, dict[str, Any]]:
         """Build a consistent response under the graph lock; send it after release."""
         params = self._query_params()
+        if path == "/api/review":
+            return 200, review.queue(service)
         if path == "/api/corpus/options":
             return 200, corpus.corpus_options(service)
         if path == "/api/status":

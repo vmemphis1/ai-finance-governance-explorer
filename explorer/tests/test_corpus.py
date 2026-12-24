@@ -78,6 +78,23 @@ class CorpusTests(unittest.TestCase):
         header, response = handler.wfile.getvalue().split(b'\r\n\r\n', 1)
         return int(header.splitlines()[0].split()[1]), json.loads(response)
 
+    def test_review_api_and_explicit_replacements(self):
+        payload = self.payload()
+        payload['replaces'] = str(A.ANZ2024AnnualReport)
+        payload['snippets'][0]['replaces'] = str(A.ANZ2024AIGovernanceEvidence)
+        self.assertEqual(self.request('GET', '/api/review'), (200, {'scans': [], 'items': []}))
+        scan = {'action': 'scan'}
+        self.assertEqual(self.request('POST', '/api/review', scan, origin='https://example.invalid')[0], 400)
+        self.assertEqual(self.request('POST', '/api/review', scan)[0], 200)
+        self.assertEqual(self.request('POST', '/api/corpus/documents', payload)[0], 201)
+        status, data = self.request('POST', '/api/review', scan)
+        self.assertEqual(status, 200)
+        self.assertCountEqual([item['iri'] for item in data['items'] if item['change'] == 'superseded'],
+                              [payload['replaces'], payload['snippets'][0]['replaces']])
+        payload = self.payload("Another synthetic quote.")
+        payload['replaces'] = str(A.CommonwealthBank)
+        self.assertEqual(self.request('POST', '/api/corpus/documents', payload)[0], 400)
+
     def test_document_and_evidence_are_queryable_after_restart(self):
         """Check that document and evidence are queryable after restart."""
         payload = self.payload('A "quoted" statement\\with a newline\nand qualifications.')

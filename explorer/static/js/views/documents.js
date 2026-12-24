@@ -44,7 +44,8 @@ export async function render(container, { saved } = {}) {
   if (!page.isConnected) return;
   clear(page).append(header(), editor);
   if (saved) page.append(el('div', { class: 'banner ok', role: 'status' },
-    `Saved “${saved.document.label}” and ${saved.snippets.length} evidence snippet(s). The document and links are available to queries now.`));
+    `Saved “${saved.document.label}” and ${saved.snippets.length} evidence snippet(s). The document and links are available to queries now. `,
+    el('a', { href: '#/review' }, 'Scan for changes in Review')));
 
   const byDocument = new Map();
   for (const snippet of evidence) {
@@ -111,5 +112,5 @@ export async function render(container, { saved } = {}) {
 /** Build the section heading and actions. */
 function head(add) {
   return el('div', { class: 'page-head corpus-head' },
-    el('h2', {}, 'Corpus'), el('button', { class: 'primary-btn', onclick: add }, '+ Add document'));
+    el('h2', {}, 'Corpus'), el('a', { href: '#/review', class: 'ghost-btn' }, 'Snapshot before editing'), el('button', { class: 'primary-btn', onclick: add }, '+ Add document'));
 }

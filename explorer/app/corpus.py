@@ -88,7 +88,9 @@ def corpus_options(service):
     properties = [p for p in service.properties.values()
                   if p['iri'].startswith(AFG) and p['iri'][len(AFG):] not in _PROVENANCE | _INTERNAL_FIELDS]
     topics = sorted({str(v) for v in graph.objects(None, A('statementTopic'))})
-    return {'owners': owners, 'records': records, 'classes': sorted(classes, key=lambda c: c['label']),
+    return {'documents': [service.describe_term(d['iri']) for d in views.documents(service)],
+            'excerpts': [service.describe_term(s['iri']) for s in views.all_evidence(service)],
+            'owners': owners, 'records': records, 'classes': sorted(classes, key=lambda c: c['label']),
             'properties': properties, 'topics': topics, 'maxFileBytes': MAX_FILE_BYTES}
 
 
@@ -218,6 +220,17 @@ def _pdf_page_count(source) -> int:
     return count
 
 
+def _replacement(service, additions, node, value, *, excerpt=False):
+    prior = _text(value, 'Superseded record', limit=2000)
+    if not prior:
+        return
+    target = URIRef(prior)
+    match = ((target, RDF.type, A('EvidenceSnippet')) if excerpt else (target, A('localPath'), None))
+    if match not in service.graph:
+        raise ValueError('Choose an existing record of the same kind to supersede.')
+    additions.add((node, DCTERMS.replaces, target))
+
+
 def _snippets(service, payload, additions, owner, owner_types, document, page_count=None):
     """Validate evidence snippets and add their graph statements."""
     snippets = payload.get('snippets', [])
@@ -235,6 +248,7 @@ def _snippets(service, payload, additions, owner, owner_types, document, page_co
             raise ValueError('For HTML use a section, printed page, or Not paginated.')
         target = _target(service, additions, spec.get('target'), owner, owner_types, document, quote)
         node = A('CorpusEvidence_' + uuid4().hex)
+        _replacement(service, additions, node, spec.get('replaces'), excerpt=True)
         identifiers.append(str(node))
         for triple in ((node, RDF.type, OWL.NamedIndividual), (node, RDF.type, A('EvidenceSnippet')),
                        (node, RDFS.label, Literal(f'Corpus evidence: {quote[:100]}')),
@@ -343,6 +357,7 @@ def save_document(service: GraphService, payload: dict):
         if document_class == A('FirmAIGovernanceDisclosure') and not _is_a(service.graph, owner_types, A('FinancialInstitution')):
             raise ValueError('A firm disclosure must be linked to a financial institution.')
         document = A('CorpusDocument_' + uuid4().hex)
+        _replacement(service, additions, document, payload.get('replaces'))
         safe_name = re.sub(r'[^A-Za-z0-9_-]', '_', Path(name).stem)[:100] + suffix
         relative = Path('corpus/uploads') / (uuid4().hex + '-' + safe_name)
         archive = (service.root / relative).resolve()

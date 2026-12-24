@@ -6,3 +6,7 @@ __pycache__/
 
 .venv/
 /ontology/ai-finance-governance.lock
+
+# Private local evidence history and blinded study material
+/.evidence-review/
+/.evaluations/

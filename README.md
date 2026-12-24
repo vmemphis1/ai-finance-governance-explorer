@@ -127,3 +127,16 @@ python3 scripts/verify_evidence_text.py
 ```
 
 The scripts audit the graph structure and provenance, run the query pack against the bundled data, and verify each evidence quotation against its cited source.
+
+## Review changes and run a blinded comparison
+
+In the local Explorer, open **Review → Save baseline** before changing the corpus. After an upload or edit, choose **Scan for changes**. Inspect the saved copies, affected records and differences before recording a decision. Review history is local and separate from graph curation.
+
+For an offline, unscored comparison of Chat's graph retrieval with text-only BM25, use the active Python environment from **Run locally**.
+
+```bash
+python3 scripts/comparison.py freeze .evaluations/frozen
+python3 scripts/comparison.py run .evaluations/frozen .evaluations/pilot
+```
+
+The [review and evaluation guide](docs/review-and-evaluation.md) covers the blind reviewer form, expert checklists, optional local generation, reproducibility and scoring. These tools do not add research findings to the thesis.

@@ -9,6 +9,8 @@ import * as graph from './views/graph.js';
 import * as schema from './views/schema.js';
 import * as documents from './views/documents.js';
 
+import * as review from './views/review.js';
+
 const ROUTES = [
   { id: 'ask', label: 'Explore', view: ask },
   { id: 'chat', label: 'Chat', view: chat },
@@ -16,6 +18,7 @@ const ROUTES = [
   { id: 'graph', label: 'Graph', view: graph },
   { id: 'schema', label: 'Schema', view: schema },
   { id: 'corpus', label: 'Corpus', view: documents },
+  { id: 'review', label: 'Review', view: review },
 ];
 
 /** Parse the current URL hash into a route and parameters. */

@@ -2,6 +2,9 @@ import { el, qs, clear, toast } from './dom.js';
 import { quoteRanges } from './quote-match.js';
 import { docUrl } from './api.js';
 
+const documentUrl = (record) => record.snapshotFile
+  ? docUrl(record.snapshotFile) + '&snapshot=1' : docUrl(record.localPath);
+
 let pdfjs = null;
 let doc = null;
 let loadingTask = null;
@@ -125,7 +128,7 @@ async function openPdf(document_) {
 
     if (token !== renderToken) return;
     const assets = '/static/vendor/';
-    loadingTask = lib.getDocument({ url: docUrl(document_.localPath),
+    loadingTask = lib.getDocument({ url: documentUrl(document_),
       cMapUrl: assets + 'cmaps/', standardFontDataUrl: assets + 'standard_fonts/',
       wasmUrl: assets + 'wasm/', iccUrl: assets + 'iccs/',
     });
@@ -227,7 +230,7 @@ function openHtml(document_, quote) {
 
 
   const frame = el('iframe', {
-    src: docUrl(document_.localPath),
+    src: documentUrl(document_),
     sandbox: 'allow-same-origin',
     title: document_.label,
   });

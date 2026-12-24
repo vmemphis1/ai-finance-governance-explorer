@@ -747,7 +747,7 @@ class _KnowledgeIndex:
         score = 0.0
         dl = rec.doc_len
         avgdl = self.avg_doc_len
-        for tok in set(query_tokens):
+        for tok in sorted(set(query_tokens)):
             tf = rec.token_counts.get(tok, 0)
             if not tf:
                 continue
@@ -1173,7 +1173,7 @@ def _retrieve_evidence(analysis: Analysis, index: _KnowledgeIndex, limit: int = 
             if {a.iri for a in rec.actors} & target_actor_iris:
                 scored.append((1.0, 0.0, rec))
 
-    scored.sort(key=lambda item: (-item[0], item[2].snippet.get("label", "")))
+    scored.sort(key=lambda item: (-item[0], item[2].snippet.get("label", ""), item[2].iri))
 
     # Balance across actors so comparisons / multi-firm queries represent each matching institution.
     if len(scored) <= limit:
@@ -2804,6 +2804,13 @@ def chat_status(
         },
         "suggestions": list(STARTER_SUGGESTIONS),
     }
+
+
+def retrieve_passages(service: GraphService, question: str, limit: int) -> list[str]:
+    """Use Chat's first-turn retriever without its graph-specific synthesis."""
+    index = _get_index(service)
+    analysis = _analyze_query(question, [], index)
+    return [rec.iri for rec in _retrieve_evidence(analysis, index, limit=limit)]
 
 
 def prepare_retrieval(service: GraphService, payload: dict[str, Any]) -> dict[str, Any]:

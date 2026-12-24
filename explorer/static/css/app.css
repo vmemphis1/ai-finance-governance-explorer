@@ -751,3 +751,22 @@ textarea.corpus-control { resize: vertical; }
   .chat-head, .chat-engine-panel, .chat-composer { padding-left: 16px; padding-right: 16px; }
   .chat-rail { border-left: 0; border-top: 1px solid var(--border); overflow: visible; }
 }
+
+/* Evidence review */
+.review-actions, .review-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.review-page { overflow-wrap: anywhere; }
+.review-page .disclose, .review-card { margin-top: 14px; }
+.review-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+.review-card summary { cursor: pointer; }
+.review-card summary span { margin-left: 10px; padding: 3px 8px; color: var(--accent); background: var(--accent-soft); border-radius: 8px; }
+.review-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 12px; }
+.review-side { padding: 14px; background: var(--surface-2); min-width: 0; }
+.review-side h4 { margin: 8px 0; }
+.review-side blockquote { margin: 12px 0; padding: 10px; font-family: var(--serif); white-space: pre-wrap; }
+.review-side dt { font-size: 12px; color: var(--text-2); margin-top: 5px; }
+.review-side dd { margin: 0; }
+.review-side .delta { background: var(--warn-soft); }
+.review-side button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.review-form { margin-top: 16px; }
+.review-form .corpus-control { flex: 1 1 140px; }
+.review-form input:last-of-type { flex-grow: 3; }

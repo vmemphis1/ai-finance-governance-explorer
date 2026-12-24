@@ -41,6 +41,10 @@ export const api = {
     body: JSON.stringify({ ...payload, documentIri }),
   }),
 
+  review: (payload) => request('/api/review', payload && {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  }),
+
   /** Fetch lookup indexes. */
   indexes:   () => request('/api/indexes'),
 

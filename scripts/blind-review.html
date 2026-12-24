@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Independent evidence review</title>
+<style>
+body { margin: 2rem auto; padding: 0 1rem; max-width: 56rem; font: 16px/1.5 system-ui; background: #f6f5f2; color: #1c1a17; overflow-wrap: anywhere }
+article, details { margin: 1rem 0; padding: 1rem; background: white; border: 1px solid #dedbd5; border-radius: .5rem }
+blockquote { font-family: Georgia, serif; border-left: .25rem solid #2f4b7c; padding-left: 1rem; margin: 1rem 0 }
+input, select, button, textarea { font: inherit; padding: .45rem; max-width: 100%; box-sizing: border-box }
+button { background: #2f4b7c; color: white; border: none; border-radius: .4rem; cursor: pointer }
+button:disabled { opacity: .5 }
+label { display: block; margin: .6rem 0 }
+textarea { display: block; width: 100% }
+small { color: #555 }
+</style>
+<h1>Independent evidence review</h1>
+<p>Read each claim with its quotation. Check the numbered sources in the frozen corpus, including exceptions and scope. Mark all citations that substantiate the claim. Leave unsupported citations unchecked. Rate quotations in context, independently of claim support.</p>
+<p>Work locally. Download before closing or reloading. Use the file picker to resume a saved draft.</p>
+<label>Reviewer ID <input id="reviewer" required></label>
+<label>Resume ratings <input type="file" id="resume" accept=".json"></label>
+<form id="form">
+  <main></main>
+  <button type="button" id="back">Previous</button>
+  <button id="next">Save and continue</button>
+  <button type="button" id="download">Download draft</button>
+  <output id="progress"></output>
+</form>
+<script type="application/json" id="data">__BLIND_DATA__</script>
+<script>
+const $ = selector => document.querySelector(selector);
+const {packet, labels} = JSON.parse($('#data').textContent);
+const ids = Object.keys(packet.answers);
+let index = 0;
+function element(tag, ...children) {
+  const node = document.createElement(tag);
+  node.append(...children);
+  return node;
+}
+function checkbox(name, value, label, checked) {
+  const input = element('input');
+  Object.assign(input, {name, value, type: 'checkbox', checked});
+  return element('label', input, ' ', label);
+}
+function show() {
+  const id = ids[index], row = packet.answers[id], rating = labels.ratings[id];
+  const main = $('main');
+  main.replaceChildren(element('small', 'Answer ' + (index + 1) + ' of ' + ids.length + ' · ' + id),
+    element('h2', row.question));
+  if (!row.claims.length) main.append(element('p', 'No claims returned.'));
+  row.claims.forEach((claim, n) => {
+    const prior = rating.claims[n];
+    const box = element('article', element('b', claim.text));
+    if (claim.quote !== null) box.append(element('blockquote', claim.quote));
+    box.append(element('p', 'Supporting citations'));
+    const citations = [...new Set(claim.citations)];
+    if (!citations.length) box.append('No citations supplied.');
+    for (const i of citations) {
+      const source = row.sources[i - 1];
+      if (!source) box.append(element('p', '[' + i + '] Invalid citation'));
+      else box.append(checkbox('support' + n, i, '[' + i + '] ' + source.title, prior.supportedBy?.includes(i) || false));
+    }
+    if (claim.quote !== null) {
+      const select = element('select');
+      select.name = 'quote' + n;
+      select.required = true;
+      select.add(new Option('Select fidelity', ''));
+      if (citations.some(i => row.sources[i - 1])) select.add(new Option('Faithful', 'yes'));
+      select.add(new Option('Inaccurate or unverifiable', 'no'));
+      select.value = prior.faithful === null ? '' : prior.faithful ? 'yes' : 'no';
+      box.append(element('label', 'Quote in context ', select));
+    }
+    main.append(box);
+  });
+  row.sources.forEach((source, n) => {
+    main.append(element('details', element('summary', '[' + (n + 1) + '] ' + source.title),
+      element('small', [source.date, source.reference, source.section, source.file, source.url].filter(Boolean).join(' · ')),
+      element('blockquote', source.text)));
+  });
+  if (packet.required) {
+    main.append(element('h3', 'Mark material omissions'));
+    packet.required[row.qid].forEach((point, n) =>
+      main.append(checkbox('omitted', n + 1, point, rating.omitted?.includes(n + 1) || false)));
+  } else main.append(element('p', 'No expert checklist supplied. Omissions will be unscored.'));
+  const notes = element('textarea');
+  Object.assign(notes, {name: 'notes', required: true, value: rating.notes || '', rows: 3});
+  main.append(element('label', 'Rationale and source references', notes));
+  $('#back').disabled = !index;
+  $('#next').textContent = index === ids.length - 1 ? 'Finish and download' : 'Save and continue';
+  $('#progress').textContent = Object.values(labels.ratings).filter(r => r.notes).length + ' saved';
+}
+function save() {
+  const form = new FormData($('#form'));
+  const rating = labels.ratings[ids[index]];
+  labels.reviewer = $('#reviewer').value.trim();
+  rating.notes = form.get('notes').trim();
+  rating.omitted = packet.required ? form.getAll('omitted').map(Number) : null;
+  rating.claims.forEach((claim, n) => {
+    claim.supportedBy = form.getAll('support' + n).map(Number);
+    const answer = form.get('quote' + n);
+    claim.faithful = answer ? answer === 'yes' : null;
+  });
+}
+function download() {
+  const a = element('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(labels, null, 2)], {type: 'application/json'}));
+  a.download = 'ratings.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+$('#form').onsubmit = event => {
+  event.preventDefault();
+  if (!$('#reviewer').reportValidity()) return;
+  save();
+  if (index + 1 < ids.length) index++;
+  else {
+    const incomplete = ids.findIndex(id => !labels.ratings[id].notes ||
+      labels.ratings[id].claims.some((c,n) => packet.answers[id].claims[n].quote !== null && c.faithful === null));
+    if (incomplete < 0) return download();
+    index = incomplete;
+  }
+  show();
+  scrollTo(0, 0);
+};
+$('#back').onclick = () => { save(); index--; show(); scrollTo(0, 0); };
+$('#download').onclick = () => { save(); download(); };
+$('#resume').onchange = async event => {
+  try {
+    const draft = JSON.parse(await event.target.files[0].text());
+    if (draft.packet !== labels.packet || !ids.every(id =>
+      draft.ratings[id].claims.length === labels.ratings[id].claims.length)) throw Error();
+    labels.ratings = draft.ratings;
+    $('#reviewer').value = draft.reviewer;
+    index = 0;
+    show();
+  } catch { alert('Choose a valid ratings file for this packet.'); }
+};
+show();
+</script>
+</html>
